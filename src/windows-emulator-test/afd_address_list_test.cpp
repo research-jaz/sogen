@@ -5,6 +5,7 @@ namespace sogen::test
     namespace
     {
         constexpr ULONG ioctl_afd_address_list_query = 0x120B3;
+        constexpr ULONG ioctl_afd_address_list_change = 0x120B4;
         constexpr uint16_t win_af_inet = 2;
         constexpr uint16_t win_af_inet6 = 23;
         constexpr ULONG ipv4_entry_size = 18;
@@ -89,6 +90,16 @@ namespace sogen::test
                 request.input_buffer_length = input_length;
                 request.output_buffer = this->storage + output_offset;
                 request.output_buffer_length = output_length;
+                return this->emu->process.devices.get(this->endpoint)->execute_ioctl(*this->emu, request);
+            }
+
+            NTSTATUS wait_for_change()
+            {
+                io_device_context request{this->emu->memory};
+                request.source_handle = this->endpoint;
+                request.io_control_code = ioctl_afd_address_list_change;
+                request.io_status_block = {this->emu->memory, this->storage + status_offset};
+                request.issuing_thread_id = 7;
                 return this->emu->process.devices.get(this->endpoint)->execute_ioctl(*this->emu, request);
             }
 
@@ -188,5 +199,16 @@ namespace sogen::test
             EXPECT_EQ(sizeof(int32_t), this->information());
             EXPECT_EQ(bytes(std::to_array<uint8_t>({0x00, 0x00, 0x00, 0x00, 0xcc})), this->output(5));
         }
+    }
+
+    TEST_F(AfdAddressListTest, AddressListChangePendsUntilCancelled)
+    {
+        auto* device = this->emu->process.devices.get(this->endpoint);
+        ASSERT_EQ(STATUS_PENDING, this->wait_for_change());
+        EXPECT_TRUE(device->has_pending_io(7));
+        EXPECT_TRUE(device->cancel_io(*this->emu, this->storage + status_offset, 7));
+        EXPECT_FALSE(device->has_pending_io(7));
+        EXPECT_EQ(STATUS_CANCELLED,
+                  this->emu->memory.read_memory<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>>(this->storage + status_offset).Status);
     }
 }

@@ -387,7 +387,13 @@ namespace sogen
 
             const auto resolved_target_handle = c.proc.resolve_object_pseudo_handle(target_object_handle, c.vcpu.active_thread);
 
-            if (!io_completion_wait::is_wait_completion_target_type(resolved_target_handle))
+            const bool is_change_watch_file =
+                resolved_target_handle.value.type == handle_types::file && !resolved_target_handle.value.is_pseudo && [&] {
+                    const auto* f = c.proc.files.get(resolved_target_handle);
+                    return f != nullptr && !f->change_watches.empty();
+                }();
+
+            if (!is_change_watch_file && !io_completion_wait::is_wait_completion_target_type(resolved_target_handle))
             {
                 c.win_emu.log.error("Wait handle type not supported: %u\n", static_cast<uint32_t>(resolved_target_handle.value.type));
                 return STATUS_OBJECT_TYPE_MISMATCH;
@@ -413,7 +419,7 @@ namespace sogen
                 case handle_types::timer:
                     return c.proc.timers.get(resolved_target_handle) != nullptr;
                 case handle_types::file:
-                    return resolved_target_handle == STDIN_HANDLE || resolved_target_handle == NUL_HANDLE;
+                    return is_change_watch_file || resolved_target_handle == STDIN_HANDLE || resolved_target_handle == NUL_HANDLE;
                 default:
                     return false;
                 }

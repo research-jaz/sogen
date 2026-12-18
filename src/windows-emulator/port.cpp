@@ -30,6 +30,25 @@ namespace sogen
         constexpr ULONG rpc_call_large_response_header_size = 0x20;
         constexpr ULONG rpc_call_max_immediate_ndr_size = 0xF00;
 
+        bool is_api_port(const std::u16string_view name)
+        {
+            constexpr std::u16string_view global_name = u"\\Windows\\ApiPort";
+            constexpr std::u16string_view session_prefix = u"\\Sessions\\";
+            if (name == global_name)
+            {
+                return true;
+            }
+
+            if (!name.starts_with(session_prefix) || !name.ends_with(global_name))
+            {
+                return false;
+            }
+
+            const auto session_id = name.substr(session_prefix.size(), name.size() - session_prefix.size() - global_name.size());
+            return !session_id.empty() &&
+                   std::ranges::all_of(session_id, [](const char16_t character) { return character >= u'0' && character <= u'9'; });
+        }
+
         // An RPC response whose NDR does not fit an inline message travels in an ALPC view: the message keeps a larger
         // header with the large-payload flag and the NDR size at 0x18, which LRPC_BASE_CCALL::UnpackResponse reads.
         std::vector<uint8_t> move_large_ndr_to_view(std::vector<uint8_t>& response)
@@ -324,7 +343,7 @@ namespace sogen
 
     std::unique_ptr<port> create_port(const std::u16string_view port)
     {
-        if (port == u"\\Windows\\ApiPort")
+        if (is_api_port(port))
         {
             return create_api_port();
         }

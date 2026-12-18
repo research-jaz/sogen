@@ -99,9 +99,9 @@ namespace sogen
             uint64_t initialize_native_thread(cpu_interface& cpu, const native_thread_bootstrap& bootstrap) const override
             {
                 auto& native = require_cpu<x86_64_cpu>(cpu);
-                const auto top = initial_stack_top(bootstrap, sizeof(CONTEXT64) + 0x40);
+                const auto top = initial_stack_top(bootstrap, sizeof(CONTEXT64) + sizeof(CONTEXT_EX) + 0x40);
                 const auto initial_sp = align_down(top - 0x10, 0x10) + 8;
-                const auto context_address = align_down(initial_sp - sizeof(CONTEXT64), alignof(CONTEXT64));
+                const auto context_address = align_down(initial_sp - sizeof(CONTEXT64) - sizeof(CONTEXT_EX), alignof(CONTEXT64));
                 const auto loader_sp = align_down(context_address - 0x10, 0x10) + 8;
 
                 install_thread_environment(cpu, bootstrap.teb);
@@ -122,6 +122,9 @@ namespace sogen
                 context.Rcx = bootstrap.start_address;
                 context.Rdx = bootstrap.argument;
                 native.write_memory(context_address, context);
+                CONTEXT_EX extension{};
+                cpu_context::initialize_legacy_extension(extension);
+                native.write_memory(context_address + sizeof(CONTEXT64), extension);
                 native.reg(x86_register::rsp, loader_sp);
                 native.reg(x86_register::rcx, context_address);
                 native.reg(x86_register::rdx, bootstrap.ntdll_image_base);

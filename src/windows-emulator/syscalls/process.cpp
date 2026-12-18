@@ -748,6 +748,27 @@ namespace sogen
 
                 return STATUS_SUCCESS;
             }
+            case ProcessHandleInformation: {
+                struct process_handle_snapshot_information
+                {
+                    uint64_t number_of_handles;
+                    uint64_t reserved;
+                };
+
+                if (process_information_length < sizeof(process_handle_snapshot_information))
+                {
+                    if (return_length)
+                    {
+                        return_length.try_write(static_cast<uint32_t>(sizeof(process_handle_snapshot_information)));
+                    }
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+
+                return handle_query<process_handle_snapshot_information>(c.emu, process_information, process_information_length,
+                                                                         return_length,
+                                                                         [](process_handle_snapshot_information& info) { info = {}; });
+            }
+
             case ProcessMitigationPolicy: {
                 // ProcessMitigationPolicy requires special handling because the caller
                 // specifies which policy to query via the Policy field in the input buffer.
@@ -882,8 +903,9 @@ namespace sogen
                                            [&](ULONG& res) { res = c.proc.hard_error_mode; });
 
             case ProcessDebugPort: {
-                const auto& proc_name = c.win_emu.mod_manager.executable->name;
-                c.win_emu.callbacks.on_suspicious_activity(std::string("Anti-debug check with ProcessDebugPort [") + proc_name + "]");
+                const auto* executable = c.win_emu.mod_manager.executable;
+                const auto proc_name = executable ? executable->name : std::string{"<unknown>"};
+                c.win_emu.callbacks.on_suspicious_activity("Anti-debug check with ProcessDebugPort [" + proc_name + "]");
 
                 return handle_query<EmulatorTraits<Emu64>::PVOID>(c.emu, process_information, process_information_length, return_length,
                                                                   [](EmulatorTraits<Emu64>::PVOID& ptr) {

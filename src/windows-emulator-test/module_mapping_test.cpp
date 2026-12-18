@@ -18,6 +18,7 @@ namespace sogen::test
         constexpr uint32_t k_code = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
         constexpr uint32_t k_rdata = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
         constexpr uint32_t k_data = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+        constexpr uint32_t k_bss = IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
 
         struct section_layout
         {
@@ -286,6 +287,11 @@ namespace sogen::test
         section_layout data_section(const uint32_t rva, const uint32_t virtual_size, const uint32_t raw_offset, const uint32_t raw_size)
         {
             return {rva, virtual_size, raw_offset, raw_size, k_data, k_data_byte};
+        }
+
+        section_layout bss_section(const uint32_t rva, const uint32_t virtual_size, const uint32_t raw_offset, const uint32_t raw_size)
+        {
+            return {rva, virtual_size, raw_offset, raw_size, k_bss, std::byte{}};
         }
 
         struct sub_page_case
@@ -1513,6 +1519,9 @@ namespace sogen::test
             {"align64k_size_unaligned",
              rejected,
              {0x10000, 0x200, 0x28000, 0x200, 0x0, {text_section(0x10000, 0x10, 0x200, 0x200), data_section(0x20000, 0x10, 0x400, 0x200)}}},
+            {"bss_ptr0_raw_nonzero",
+             accepted,
+             {0x1000, 0x200, 0x3000, 0x200, 0x400, {text_section(0x1000, 0x10, 0x200, 0x200), bss_section(0x2000, 0x400, 0x0, 0x200)}}},
         };
 
         std::ranges::transform(k_sub_page_cases, std::back_inserter(rows), sub_page_row);

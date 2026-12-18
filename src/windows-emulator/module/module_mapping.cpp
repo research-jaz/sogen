@@ -643,7 +643,11 @@ namespace sogen
                 const uint64_t slot_size = section.Misc.VirtualSize ? section.Misc.VirtualSize : section.SizeOfRawData;
                 require(section.VirtualAddress == next_virtual_address && slot_size != 0);
                 require(raw_data_end_fits(section, file_alignment));
-                require(i + 1 == section_count || section.PointerToRawData != 0 || section.SizeOfRawData == 0, STATUS_INVALID_IMAGE_NOT_MZ);
+                const bool is_uninitialized_only =
+                    (section.Characteristics & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_CNT_UNINITIALIZED_DATA)) ==
+                    IMAGE_SCN_CNT_UNINITIALIZED_DATA;
+                require(i + 1 == section_count || section.PointerToRawData != 0 || section.SizeOfRawData == 0 || is_uninitialized_only,
+                        STATUS_INVALID_IMAGE_NOT_MZ);
                 next_virtual_address += align_up(slot_size, section_alignment);
             }
 
@@ -1067,17 +1071,58 @@ namespace sogen
 
         bool protect_module_memory(memory_manager& memory, const mapped_module& binary, const size_t headers_size)
         {
-            if (!memory.protect_memory(binary.image_base, headers_size, memory_permission::read))
+            constexpr size_t page_size = image_header_page_size;
+            const auto page_count = static_cast<size_t>(page_align_up(binary.size_of_image) / page_size);
+            if (page_count == 0)
             {
-                return false;
+                return true;
             }
 
+            std::vector<memory_permission> page_permissions(page_count, memory_permission::none);
+            const auto add_range = [&](const uint64_t start, const size_t length, const memory_permission permissions) {
+                if (length == 0 || start < binary.image_base)
+                {
+                    return;
+                }
+
+                const auto begin_page = static_cast<size_t>((page_align_down(start) - binary.image_base) / page_size);
+                const auto end_offset = page_align_up((start - binary.image_base) + length);
+                const auto end_page = (std::min)(page_count, static_cast<size_t>(end_offset / page_size));
+                for (size_t page = begin_page; page < end_page; ++page)
+                {
+                    page_permissions[page] |= permissions;
+                }
+            };
+
+            add_range(binary.image_base, headers_size, memory_permission::read);
             for (const auto& section : binary.sections)
             {
-                if (!memory.protect_memory(section.region.start, section.region.length, section.region.permissions, nullptr))
+                add_range(section.region.start, section.region.length, section.region.permissions);
+            }
+
+            size_t run_start = 0;
+            while (run_start < page_count)
+            {
+                if (page_permissions[run_start] == memory_permission::none)
+                {
+                    ++run_start;
+                    continue;
+                }
+
+                size_t run_end = run_start + 1;
+                while (run_end < page_count && page_permissions[run_end] == page_permissions[run_start])
+                {
+                    ++run_end;
+                }
+
+                const auto address = binary.image_base + run_start * page_size;
+                const auto length = (run_end - run_start) * page_size;
+                if (!memory.protect_memory(address, length, page_permissions[run_start], nullptr))
                 {
                     return false;
                 }
+
+                run_start = run_end;
             }
 
             return true;

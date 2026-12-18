@@ -1233,6 +1233,8 @@ namespace sogen
                     return this->ioctl_set_information(win_emu, c);
                 case AFD_ADDRESS_LIST_QUERY:
                     return ioctl_address_list_query(win_emu, c);
+                case AFD_ADDRESS_LIST_CHANGE:
+                    return this->delay_ioctrl(win_emu, c);
                 case AFD_GET_INFORMATION:
                 case AFD_QUERY_HANDLES:
                 case AFD_TRANSPORT_IOCTL:

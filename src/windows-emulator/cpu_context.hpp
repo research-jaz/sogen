@@ -59,6 +59,7 @@ namespace sogen
         // Puts a user context's control registers as KxContextToKframes keeps them in the trap frame, where
         // KeContextFromKframes reads them back for an exception's handlers; bit 1 of EFlags stays clear there.
         void sanitize_control(CONTEXT64& context, bool wow64_process, context_verification verification);
+        void initialize_legacy_extension(CONTEXT_EX& extension);
 
         void save(x86_64_cpu& emu, CONTEXT64& context);
         void restore(x86_64_cpu& emu, const CONTEXT64& context, bool wow64_process,

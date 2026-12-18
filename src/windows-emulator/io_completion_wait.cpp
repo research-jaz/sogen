@@ -80,6 +80,11 @@ namespace sogen
                     return entry && entry->is_signaled(win_emu.clock());
                 }
 
+                case handle_types::file: {
+                    const auto* f = process.files.get_by_index(target.index);
+                    return f && f->change_watches.empty();
+                }
+
                 default:
                     return false;
                 }

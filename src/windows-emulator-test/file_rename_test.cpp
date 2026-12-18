@@ -125,4 +125,36 @@ namespace sogen::test
         EXPECT_FALSE(std::filesystem::exists(this->directory / "source.txt"));
         EXPECT_EQ("source", this->read_host_file("fresh.txt"));
     }
+
+    TEST_F(FileRenameTest, RenameExRespectsReplaceFlag)
+    {
+        const auto rename_ex = [&](const std::u16string_view target, const ULONG flags) {
+            const auto info_address = this->storage + 0x100;
+            const auto name_length = static_cast<ULONG>(target.size() * sizeof(char16_t));
+
+            FILE_RENAME_INFORMATION info{};
+            info.FileNameLength = name_length;
+            this->emu.memory.write_memory(info_address, &info, sizeof(info));
+            this->emu.memory.write_memory(info_address, &flags, sizeof(flags));
+            this->emu.memory.write_memory(info_address + offsetof(FILE_RENAME_INFORMATION, FileName), target.data(), name_length);
+
+            return syscalls::handle_NtSetInformationFile(this->context(), this->source_handle, {this->emu.memory, this->storage},
+                                                         info_address, sizeof(info) + name_length, FileRenameInformationEx);
+        };
+
+        EXPECT_EQ(STATUS_OBJECT_NAME_COLLISION, rename_ex(u"x:\\existing.txt", 0));
+        EXPECT_EQ(STATUS_SUCCESS, rename_ex(u"x:\\existing.txt", 1));
+        this->close_source();
+
+        EXPECT_FALSE(std::filesystem::exists(this->directory / "source.txt"));
+        EXPECT_EQ("source", this->read_host_file("existing.txt"));
+    }
+
+    TEST_F(FileRenameTest, TrackingInformationReturnsNotSupported)
+    {
+        EXPECT_EQ(STATUS_NOT_SUPPORTED,
+                  syscalls::handle_NtSetInformationFile(this->context(), this->source_handle, {this->emu.memory, this->storage},
+                                                        this->storage + 0x100, 16, FileTrackingInformation));
+        this->close_source();
+    }
 }

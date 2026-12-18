@@ -10,6 +10,8 @@ namespace sogen
     {
         constexpr std::array<uint8_t, 16> exporter_interface{0xe6, 0x73, 0x0c, 0xe6, 0xf9, 0x88, 0xcf, 0x11,
                                                              0x9a, 0xf1, 0x00, 0x20, 0xaf, 0x6e, 0x72, 0xf4};
+        constexpr std::array<uint8_t, 16> iscm_interface{0x1e, 0x24, 0x2f, 0x41, 0x2a, 0xc1, 0xce, 0x11,
+                                                         0xab, 0xff, 0x00, 0x20, 0xaf, 0x6e, 0x7a, 0x17};
         constexpr std::array<uint8_t, 16> endpoint_mapper_interface{0x08, 0x83, 0xaf, 0xe1, 0x1f, 0x5d, 0xc9, 0x11,
                                                                     0x91, 0xa4, 0x08, 0x00, 0x2b, 0x14, 0xa0, 0xfa};
         constexpr uint32_t endpoint_mapper_map = 3;
@@ -144,7 +146,7 @@ namespace sogen
                                 utils::aligned_binary_writer& writer, std::vector<alpc_reply_handle>&) override
             {
                 const auto interface_id = this->bound_interface();
-                if (interface_id != exporter_interface && interface_id != endpoint_mapper_interface)
+                if (interface_id != exporter_interface && interface_id != endpoint_mapper_interface && interface_id != iscm_interface)
                 {
                     return STATUS_NOT_SUPPORTED;
                 }
@@ -161,6 +163,10 @@ namespace sogen
                     if (interface_id == endpoint_mapper_interface)
                     {
                         return map_endpoint(procedure, reader, writer);
+                    }
+                    if (interface_id == iscm_interface)
+                    {
+                        return this->handle_iscm(procedure, reader, writer);
                     }
                     if (procedure == 6)
                     {
@@ -217,6 +223,7 @@ namespace sogen
                 rpc_port::serialize_object(buffer);
                 buffer.write(this->next_id_);
                 buffer.write(this->next_server_oxid_);
+                buffer.write(this->next_clsid_reg_);
                 buffer.write_vector(this->clients_);
                 buffer.write_map(this->apartments_);
             }
@@ -226,6 +233,7 @@ namespace sogen
                 rpc_port::deserialize_object(buffer);
                 buffer.read(this->next_id_);
                 buffer.read(this->next_server_oxid_);
+                buffer.read(this->next_clsid_reg_);
                 buffer.read_vector(this->clients_);
                 buffer.read_map(this->apartments_);
             }
@@ -657,8 +665,54 @@ namespace sogen
                 return STATUS_SUCCESS;
             }
 
+            NTSTATUS handle_iscm(const uint32_t procedure, connect_reader& reader, utils::aligned_binary_writer& writer)
+            {
+                if (procedure == 0)
+                {
+                    // ServerRegisterClsid(hRpc, phProcess, flags, optional_ids, pregin, &pregout, &prpcstat)
+                    (void)this->read_connection(reader);
+                    (void)reader.read<uint32_t>();
+                    if (reader.pointer() != 0)
+                    {
+                        const auto str_count = static_cast<size_t>(reader.pointer());
+                        for (size_t i = 0; i < str_count; ++i)
+                        {
+                            (void)reader.string();
+                        }
+                    }
+                    const auto max_count = reader.pointer();
+                    const auto reg_count = reader.read<uint32_t>();
+                    if (reg_count == 0 || reg_count > 1024 || max_count != reg_count)
+                    {
+                        return STATUS_INVALID_PARAMETER;
+                    }
+
+                    writer.write_ndr_pointer(true);
+                    writer.write_pointer_sized(reg_count);
+                    writer.write<uint32_t>(reg_count);
+                    for (uint32_t i = 0; i < reg_count; ++i)
+                    {
+                        writer.write<uint32_t>(this->next_clsid_reg_++);
+                    }
+                    writer.write<uint32_t>(0);
+                    writer.write<uint32_t>(0);
+                    return STATUS_SUCCESS;
+                }
+
+                if (procedure == 1)
+                {
+                    // ServerRevokeClsid(hRpc, phProcess, prevcls)
+                    (void)this->read_connection(reader);
+                    writer.write<uint32_t>(0);
+                    return STATUS_SUCCESS;
+                }
+
+                return STATUS_NOT_SUPPORTED;
+            }
+
             uint64_t next_id_{1};
             uint64_t next_server_oxid_{0x100000000};
+            uint32_t next_clsid_reg_{1};
             std::vector<client_connection> clients_{};
             std::map<uint64_t, apartment_registration> apartments_{};
         };

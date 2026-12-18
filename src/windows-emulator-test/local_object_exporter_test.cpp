@@ -11,6 +11,8 @@ namespace sogen::test
                                                              0x9a, 0xf1, 0x00, 0x20, 0xaf, 0x6e, 0x72, 0xf4};
         constexpr std::array<uint8_t, 16> endpoint_mapper_interface{0x08, 0x83, 0xaf, 0xe1, 0x1f, 0x5d, 0xc9, 0x11,
                                                                     0x91, 0xa4, 0x08, 0x00, 0x2b, 0x14, 0xa0, 0xfa};
+        constexpr std::array<uint8_t, 16> iscm_interface{0x1e, 0x24, 0x2f, 0x41, 0x2a, 0xc1, 0xce, 0x11,
+                                                         0xab, 0xff, 0x00, 0x20, 0xaf, 0x6e, 0x7a, 0x17};
         using connection_context = std::array<uint8_t, 20>;
 
         class LocalObjectExporterTest : public RpcProtocolTest
@@ -360,5 +362,38 @@ namespace sogen::test
         EXPECT_EQ(STATUS_INVALID_PARAMETER, this->call(0, this->connect_request(0x20001)).status);
         EXPECT_EQ(STATUS_INVALID_PARAMETER, this->call(6, {}).status);
         EXPECT_EQ(STATUS_INVALID_PARAMETER, this->call(10, {}).status);
+    }
+
+    TEST_F(LocalObjectExporterTest, IscmRegistersAndRevokesClsids)
+    {
+        for (const size_t width : {size_t{4}, size_t{8}})
+        {
+            this->bind(u"\\RPC Control\\epmapper", exporter_interface, width);
+            auto conn = this->call(0, this->connect_request());
+            ASSERT_EQ(STATUS_SUCCESS, conn.status);
+            ASSERT_TRUE(conn.payload.has_value());
+            const auto context = read<connection_context>(*conn.payload, 24);
+
+            this->bind(std::move(this->endpoint), iscm_interface, width);
+            std::vector<uint8_t> reg_req;
+            utils::aligned_binary_writer reg_writer(reg_req, width);
+            reg_writer.write(context);
+            reg_writer.write<uint32_t>(0);
+            reg_writer.write_ndr_pointer(false);
+            reg_writer.write_pointer_sized(2);
+            reg_writer.write<uint32_t>(2);
+            const auto reg_result = this->call(0, reg_req);
+            ASSERT_EQ(STATUS_SUCCESS, reg_result.status);
+            ASSERT_TRUE(reg_result.payload.has_value());
+            EXPECT_EQ(0u, read<uint32_t>(*reg_result.payload, reg_result.payload->size() - 4));
+
+            std::vector<uint8_t> rev_req;
+            utils::aligned_binary_writer rev_writer(rev_req, width);
+            rev_writer.write(context);
+            const auto rev_result = this->call(1, rev_req);
+            ASSERT_EQ(STATUS_SUCCESS, rev_result.status);
+            ASSERT_TRUE(rev_result.payload.has_value());
+            EXPECT_EQ(0u, read<uint32_t>(*rev_result.payload, rev_result.payload->size() - 4));
+        }
     }
 }
