@@ -436,6 +436,16 @@ namespace sogen
                 return this->take(length);
             }
 
+            void skip_bytes(size_t length)
+            {
+                while (length > 0)
+                {
+                    const auto piece = this->source_ ? std::min(length, chunk_size) : length;
+                    (void)this->take(piece);
+                    length -= piece;
+                }
+            }
+
             void read_chunked(const size_t length, const std::function<void(size_t offset, std::span<const std::byte> chunk)>& consume)
             {
                 this->begin_entry(length);
