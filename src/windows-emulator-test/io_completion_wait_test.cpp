@@ -296,6 +296,19 @@ namespace sogen::test
         EXPECT_EQ(this->associate(file_handle), STATUS_OBJECT_TYPE_MISMATCH);
     }
 
+    TEST_F(ConsoleWaitCompletionTest, DirectoryChangeWatchFileHandleAssociatesWithoutImmediateSignal)
+    {
+        file watched_dir{};
+        watched_dir.change_watches.emplace_back();
+        const auto dir_handle = this->emu->process.files.store(std::move(watched_dir));
+
+        ASSERT_EQ(this->associate(dir_handle), STATUS_SUCCESS);
+        EXPECT_FALSE(this->signaled->read());
+
+        io_completion_message message{};
+        EXPECT_FALSE(io_completion_wait::dequeue_io_completion_message(*this->emu, this->completion, message));
+    }
+
     using WaitCompletionCancelTest = ConsoleWaitCompletionTest;
 
     // Expected values captured on Windows 11 (build 26200), x64 and WoW64.

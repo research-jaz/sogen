@@ -1282,14 +1282,34 @@ namespace sogen
                         });
                     });
 
-            case SystemNumaProcessorMap:
-                return handle_query<SYSTEM_NUMA_INFORMATION64>(c.emu, system_information, system_information_length, return_length,
-                                                               [&](SYSTEM_NUMA_INFORMATION64& info) {
-                                                                   memset(&info, 0, sizeof(info));
-                                                                   info.ActiveProcessorsGroupAffinity->Mask = 0xFFF;
-                                                                   info.AvailableMemory[0] = 0xFFF;
-                                                                   info.Pad[0] = 0xFFF;
-                                                               });
+            case SystemNumaProcessorMap: {
+                if (system_information_length < sizeof(ULONG))
+                {
+                    if (return_length)
+                    {
+                        return_length.try_write(static_cast<ULONG>(sizeof(ULONG)));
+                    }
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+
+                SYSTEM_NUMA_INFORMATION64 info{};
+                info.HighestNodeNumber = 0;
+                info.ActiveProcessorsGroupAffinity[0].Mask = 0xFFF;
+
+                const auto copy_size = std::min<size_t>(system_information_length, sizeof(info));
+                if (!system_information || !c.emu.try_write_memory(system_information, &info, copy_size))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                if (return_length)
+                {
+                    const auto reported = std::min<ULONG>(
+                        system_information_length, static_cast<ULONG>(offsetof(SYSTEM_NUMA_INFORMATION64, ActiveProcessorsGroupAffinity) +
+                                                                      sizeof(EMU_GROUP_AFFINITY64)));
+                    return_length.try_write(reported);
+                }
+                return STATUS_SUCCESS;
+            }
 
             case SystemErrorPortTimeouts:
                 return handle_query<SYSTEM_ERROR_PORT_TIMEOUTS>(c.emu, system_information, system_information_length, return_length,
@@ -1440,12 +1460,34 @@ namespace sogen
                 return handle_query<ULONG>(c.emu, system_information, system_information_length, return_length,
                                            [&](ULONG& alignment) { alignment = 64; });
 
-            case SystemNumaAvailableMemory:
-                return handle_query<SYSTEM_NUMA_INFORMATION64>(c.emu, system_information, system_information_length, return_length,
-                                                               [&](SYSTEM_NUMA_INFORMATION64& info) {
-                                                                   memset(&info, 0, sizeof(info));
-                                                                   info.AvailableMemory[0] = 0x80000000ull;
-                                                               });
+            case SystemNumaAvailableMemory: {
+                if (system_information_length < sizeof(ULONG))
+                {
+                    if (return_length)
+                    {
+                        return_length.try_write(static_cast<ULONG>(sizeof(ULONG)));
+                    }
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+
+                SYSTEM_NUMA_INFORMATION64 info{};
+                info.HighestNodeNumber = 0;
+                info.AvailableMemory[0] = 0x80000000ull;
+
+                const auto copy_size = std::min<size_t>(system_information_length, sizeof(info));
+                if (!system_information || !c.emu.try_write_memory(system_information, &info, copy_size))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                if (return_length)
+                {
+                    const auto reported =
+                        std::min<ULONG>(system_information_length,
+                                        static_cast<ULONG>(offsetof(SYSTEM_NUMA_INFORMATION64, AvailableMemory) + sizeof(ULONGLONG)));
+                    return_length.try_write(reported);
+                }
+                return STATUS_SUCCESS;
+            }
 
             // The second class only differs in what newer ntdll builds ask it with, as IsWow64Process does.
             case SystemSupportedProcessorArchitectures:
@@ -1540,6 +1582,30 @@ namespace sogen
                 const system_code_integrity_policy_information information{};
                 return c.emu.try_write_memory(system_information, &information, sizeof(information)) ? STATUS_SUCCESS
                                                                                                      : STATUS_ACCESS_VIOLATION;
+            }
+
+            case SystemShadowStackInformation:
+                return handle_query<ULONG>(c.emu, system_information, system_information_length, return_length,
+                                           [](ULONG& flags) { flags = 0; });
+
+            case SystemTimeAdjustmentInformation: {
+                struct system_query_time_adjust_information
+                {
+                    ULONG time_adjustment;
+                    ULONG time_increment;
+                    BOOLEAN enable;
+                };
+
+                static_assert(sizeof(system_query_time_adjust_information) == 12);
+
+                return handle_query<system_query_time_adjust_information>(c.emu, system_information, system_information_length,
+                                                                          return_length, [](system_query_time_adjust_information& info) {
+                                                                              constexpr ULONG default_timer_increment = 0x0002625A;
+                                                                              info = {};
+                                                                              info.time_adjustment = default_timer_increment;
+                                                                              info.time_increment = default_timer_increment;
+                                                                              info.enable = TRUE;
+                                                                          });
             }
 
             case SystemBootEnvironmentInformation:

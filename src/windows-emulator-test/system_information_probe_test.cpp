@@ -166,4 +166,40 @@ namespace sogen::test
         EXPECT_TRUE(this->emu.memory.is_guard_page(guarded));
         EXPECT_EQ(unwritten, this->emu.memory.read_memory<uint32_t>(this->return_length));
     }
+
+    TEST_F(SystemInformationProbeTest, NumaQueriesAcceptBuffersDownToUlong)
+    {
+        for (const auto info_class : {SystemNumaProcessorMap, SystemNumaAvailableMemory})
+        {
+            this->emu.memory.write_memory(this->return_length, unwritten);
+            EXPECT_EQ(STATUS_INFO_LENGTH_MISMATCH, this->query(info_class, this->buffer, sizeof(ULONG) - 1, this->return_length));
+
+            this->emu.memory.set_memory(this->buffer, sentinel, 32);
+            this->emu.memory.write_memory(this->return_length, unwritten);
+            EXPECT_EQ(STATUS_SUCCESS, this->query(info_class, this->buffer, sizeof(ULONG), this->return_length));
+            EXPECT_EQ(0u, this->emu.memory.read_memory<ULONG>(this->buffer));
+            EXPECT_EQ(sizeof(ULONG), this->emu.memory.read_memory<uint32_t>(this->return_length));
+            EXPECT_EQ(sentinel, this->emu.memory.read_memory<uint8_t>(this->buffer + sizeof(ULONG)));
+
+            this->emu.memory.set_memory(this->buffer, 0, sizeof(SYSTEM_NUMA_INFORMATION64));
+            this->emu.memory.write_memory(this->return_length, unwritten);
+            EXPECT_EQ(STATUS_SUCCESS,
+                      this->query(info_class, this->buffer, static_cast<uint32_t>(sizeof(SYSTEM_NUMA_INFORMATION64)), this->return_length));
+            const auto info = this->emu.memory.read_memory<SYSTEM_NUMA_INFORMATION64>(this->buffer);
+            EXPECT_EQ(0u, info.HighestNodeNumber);
+            if (info_class == SystemNumaProcessorMap)
+            {
+                EXPECT_NE(0u, info.ActiveProcessorsGroupAffinity[0].Mask);
+                EXPECT_EQ(offsetof(SYSTEM_NUMA_INFORMATION64, ActiveProcessorsGroupAffinity) +
+                              sizeof(info.ActiveProcessorsGroupAffinity[0]),
+                          this->emu.memory.read_memory<uint32_t>(this->return_length));
+            }
+            else
+            {
+                EXPECT_NE(0u, info.AvailableMemory[0]);
+                EXPECT_EQ(offsetof(SYSTEM_NUMA_INFORMATION64, AvailableMemory) + sizeof(ULONGLONG),
+                          this->emu.memory.read_memory<uint32_t>(this->return_length));
+            }
+        }
+    }
 }

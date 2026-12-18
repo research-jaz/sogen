@@ -160,6 +160,153 @@ namespace sogen::test
         EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtLockFile(context, file_handle, {}, 0, 0, status, offset, length, 0, TRUE, FALSE));
     }
 
+    TEST(FileWriteTest, ReadRejectsInvalidOutputBufferWithoutAdvancingPosition)
+    {
+        const auto directory = create_test_directory();
+        const auto cleanup = utils::finally([&] {
+            std::error_code error{};
+            std::filesystem::remove_all(directory, error);
+        });
+
+        constexpr std::string_view contents = "hello world";
+        std::ofstream{directory / "input.bin", std::ios::binary} << contents;
+
+        auto emu = create_empty_emulator();
+        emu.file_sys.map(windows_path{'x', {}}, directory, filesystem_mode::read_write);
+        const auto storage = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const syscall_context context{.win_emu = emu, .emu = emu.vcpu(0).cpu, .vcpu = emu.vcpu(0), .proc = emu.process};
+        const auto file_handle = create_guest_file(emu, context, storage, u"\\??\\x:\\input.bin", GENERIC_READ | GENERIC_WRITE);
+        auto* file_obj = emu.process.files.get(file_handle);
+        ASSERT_NE(file_obj, nullptr);
+        ASSERT_EQ(contents.size(), file_obj->handle.write(std::as_bytes(std::span(contents))));
+        ASSERT_TRUE(file_obj->handle.seek_to(0));
+
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION,
+                  syscalls::handle_NtReadFile(context, file_handle, 0, 0, 0, {emu.memory, storage}, storage + 0x2000,
+                                              static_cast<ULONG>(contents.size()), {emu.memory}, {emu.memory}));
+        EXPECT_EQ(0, emu.process.files.get(file_handle)->handle.tell());
+
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtReadFile(context, file_handle, 0, 0, 0, {emu.memory, storage}, storage + 0x100,
+                                                              static_cast<ULONG>(contents.size()), {emu.memory}, {emu.memory}));
+        const auto actual = emu.memory.read_memory(storage + 0x100, contents.size());
+        EXPECT_EQ(contents, std::string_view(reinterpret_cast<const char*>(actual.data()), actual.size()));
+    }
+
+    TEST(FileWriteTest, ReadWithOversizedLengthProbesBeforeReadingAndDoesNotStop)
+    {
+        const auto directory = create_test_directory();
+        const auto cleanup = utils::finally([&] {
+            std::error_code error{};
+            std::filesystem::remove_all(directory, error);
+        });
+
+        auto emu = create_empty_emulator();
+        emu.file_sys.map(windows_path{'x', {}}, directory, filesystem_mode::read_write);
+        const auto storage = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const syscall_context context{.win_emu = emu, .emu = emu.vcpu(0).cpu, .vcpu = emu.vcpu(0), .proc = emu.process};
+        const auto file_handle = create_guest_file(emu, context, storage, u"\\??\\x:\\input.bin", GENERIC_READ | GENERIC_WRITE);
+        auto* file_obj = emu.process.files.get(file_handle);
+        ASSERT_NE(file_obj, nullptr);
+        ASSERT_TRUE(file_obj->handle.seek_to(0));
+
+        const emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> status{emu.memory, storage + 0x10};
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION, syscalls::handle_NtReadFile(context, file_handle, 0, 0, 0, status, storage + 0x100,
+                                                                       std::numeric_limits<ULONG>::max(), {emu.memory}, {emu.memory}));
+        EXPECT_EQ(0, file_obj->handle.tell());
+        EXPECT_EQ(stop_reason::none, emu.last_stop_reason());
+    }
+
+    TEST(FileWriteTest, NulDeviceReadWithOversizedLengthSucceedsWithoutStopping)
+    {
+        auto emu = create_empty_emulator();
+        const auto storage = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const syscall_context context{.win_emu = emu, .emu = emu.vcpu(0).cpu, .vcpu = emu.vcpu(0), .proc = emu.process};
+        const emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> status{emu.memory, storage};
+        status.write({});
+
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtReadFile(context, NUL_HANDLE, 0, 0, 0, status, 0, std::numeric_limits<ULONG>::max(),
+                                                              {emu.memory}, {emu.memory}));
+        EXPECT_EQ(0u, status.read().Information);
+        EXPECT_EQ(stop_reason::none, emu.last_stop_reason());
+    }
+
+    TEST(FileWriteTest, ReadStreamsLargeFilesInBoundedChunks)
+    {
+        const auto directory = create_test_directory();
+        const auto cleanup = utils::finally([&] {
+            std::error_code error{};
+            std::filesystem::remove_all(directory, error);
+        });
+
+        std::string contents(64 * 1024 + 123, '\0');
+        for (size_t i = 0; i < contents.size(); ++i)
+        {
+            contents[i] = static_cast<char>((i * 31 + i / 251) & 0xFF);
+        }
+
+        auto emu = create_empty_emulator();
+        emu.file_sys.map(windows_path{'x', {}}, directory, filesystem_mode::read_write);
+        const auto storage = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const auto buffer = emu.memory.allocate_memory(0x20000, memory_permission::read_write);
+        const syscall_context context{.win_emu = emu, .emu = emu.vcpu(0).cpu, .vcpu = emu.vcpu(0), .proc = emu.process};
+        const auto file_handle = create_guest_file(emu, context, storage, u"\\??\\x:\\input.bin", GENERIC_READ | GENERIC_WRITE);
+        auto* file_obj = emu.process.files.get(file_handle);
+        ASSERT_NE(file_obj, nullptr);
+        ASSERT_EQ(contents.size(), file_obj->handle.write(std::as_bytes(std::span{contents.data(), contents.size()})));
+        ASSERT_TRUE(file_obj->handle.flush());
+        ASSERT_TRUE(file_obj->handle.seek_to(0));
+
+        const emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> status{emu.memory, storage + 0x10};
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtReadFile(context, file_handle, 0, 0, 0, status, buffer,
+                                                              static_cast<ULONG>(contents.size()), {emu.memory}, {emu.memory}));
+        EXPECT_EQ(STATUS_SUCCESS, status.read().Status);
+        EXPECT_EQ(contents.size(), status.read().Information);
+        const auto actual = emu.memory.read_memory(buffer, contents.size());
+        EXPECT_EQ(0, std::memcmp(contents.data(), actual.data(), contents.size()));
+        EXPECT_EQ(static_cast<int64_t>(contents.size()), file_obj->handle.tell());
+        EXPECT_EQ(stop_reason::none, emu.last_stop_reason());
+    }
+
+    TEST(FileWriteTest, ReadStopsAtEndOfFileWithoutOverwritingPastBytesRead)
+    {
+        const auto directory = create_test_directory();
+        const auto cleanup = utils::finally([&] {
+            std::error_code error{};
+            std::filesystem::remove_all(directory, error);
+        });
+
+        constexpr std::string_view contents = "hello world";
+
+        auto emu = create_empty_emulator();
+        emu.file_sys.map(windows_path{'x', {}}, directory, filesystem_mode::read_write);
+        const auto storage = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const auto buffer = emu.memory.allocate_memory(0x2000, memory_permission::read_write);
+        const syscall_context context{.win_emu = emu, .emu = emu.vcpu(0).cpu, .vcpu = emu.vcpu(0), .proc = emu.process};
+        const auto file_handle = create_guest_file(emu, context, storage, u"\\??\\x:\\input.bin", GENERIC_READ | GENERIC_WRITE);
+        auto* file_obj = emu.process.files.get(file_handle);
+        ASSERT_NE(file_obj, nullptr);
+        ASSERT_EQ(contents.size(), file_obj->handle.write(std::as_bytes(std::span(contents))));
+        ASSERT_TRUE(file_obj->handle.flush());
+        ASSERT_TRUE(file_obj->handle.seek_to(0));
+
+        emu.memory.write_memory(buffer + contents.size(), "\xAB", 1);
+        const emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> status{emu.memory, storage + 0x10};
+        ASSERT_EQ(STATUS_SUCCESS,
+                  syscalls::handle_NtReadFile(context, file_handle, 0, 0, 0, status, buffer, 0x2000, {emu.memory}, {emu.memory}));
+        EXPECT_EQ(STATUS_SUCCESS, status.read().Status);
+        EXPECT_EQ(contents.size(), status.read().Information);
+        const auto actual = emu.memory.read_memory(buffer, contents.size());
+        EXPECT_EQ(contents, std::string_view(reinterpret_cast<const char*>(actual.data()), actual.size()));
+        const auto sentinel = emu.memory.read_memory(buffer + contents.size(), 1);
+        EXPECT_EQ(0xAB, static_cast<unsigned char>(sentinel[0]));
+
+        ASSERT_EQ(STATUS_END_OF_FILE,
+                  syscalls::handle_NtReadFile(context, file_handle, 0, 0, 0, status, buffer, 0x2000, {emu.memory}, {emu.memory}));
+        EXPECT_EQ(STATUS_END_OF_FILE, status.read().Status);
+        EXPECT_EQ(0u, status.read().Information);
+        EXPECT_EQ(stop_reason::none, emu.last_stop_reason());
+    }
+
     TEST(FileWriteTest, LocksBelongToTheFileObjectAcrossDuplicateHandles)
     {
         const auto directory = create_test_directory();

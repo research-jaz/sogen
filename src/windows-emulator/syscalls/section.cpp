@@ -917,8 +917,12 @@ namespace sogen
 
                 base_address.write(binary->image_base);
 
-                // Should return STATUS_IMAGE_MACHINE_TYPE_MISMATCH if a 64-bit process tried to map a 32-bit PE.
-                if (!c.win_emu.process.is_wow64_process && binary->machine == IMAGE_FILE_MACHINE_I386)
+                // A 64-bit process can map code-less/resource-only 32-bit DLLs (e.g. icudt.dll, MUI DLLs) without a mismatch error.
+                const bool image_contains_code =
+                    binary->entry_point != binary->image_base || std::ranges::any_of(binary->sections, [](const auto& section) {
+                        return (section.region.permissions & memory_permission::exec) != memory_permission::none;
+                    });
+                if (!c.win_emu.process.is_wow64_process && binary->machine == IMAGE_FILE_MACHINE_I386 && image_contains_code)
                 {
                     return STATUS_IMAGE_MACHINE_TYPE_MISMATCH;
                 }
