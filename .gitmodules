@@ -81,3 +81,7 @@
 	path = deps/curl
 	url = https://github.com/curl/curl.git
 	shallow = true
+[submodule "deps/fast-decomp"]
+	path = deps/fast-decomp
+	url = https://github.com/research-jaz/fast-decomp.git
+	shallow = true
