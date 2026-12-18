@@ -97,6 +97,7 @@ namespace sogen
             std::filesystem::path minidump_path{};
             std::filesystem::path report_path{};
             std::filesystem::path stdout_path{};
+            std::filesystem::path dump_windows{};
             std::string report_format{"jsonl"};
             std::string whp_execution_hook_mode{"auto"};
             std::optional<backend_type> backend{};
@@ -106,6 +107,7 @@ namespace sogen
             std::optional<bool> instruction_precision{};
             bool native_timing{false};
             bool keep_guest_time{false};
+            uint64_t stop_after_ms{};
             uint32_t vcpu_count{1};
             std::filesystem::path registry_path{get_current_binary_dir() / "registry"};
             std::vector<std::filesystem::path> registry_files{};
@@ -221,6 +223,19 @@ namespace sogen
             if (options.reproducible)
             {
                 arguments.emplace_back("--reproducible");
+            }
+            if (options.silent)
+            {
+                arguments.emplace_back("--silent");
+            }
+            if (options.stop_after_ms != 0)
+            {
+                arguments.insert(arguments.end(), {"--stop-after-ms", std::to_string(options.stop_after_ms)});
+            }
+            if (!options.dump_windows.empty())
+            {
+                arguments.emplace_back("--dump-windows");
+                arguments.push_back((options.dump_windows / ("child-" + std::to_string(child_id))).string());
             }
             if (options.instruction_precision)
             {
@@ -518,11 +533,48 @@ namespace sogen
             }
         }
 
+        void write_ppm(const std::filesystem::path& path, const uint32_t width, const uint32_t height,
+                       const std::span<const uint32_t> pixels)
+        {
+            std::ofstream file{path, std::ios::binary | std::ios::trunc};
+            file << "P6\n" << width << " " << height << "\n255\n";
+            for (const auto pixel : pixels)
+            {
+                const std::array<char, 3> rgb{
+                    static_cast<char>((pixel >> 16) & 0xFFu),
+                    static_cast<char>((pixel >> 8) & 0xFFu),
+                    static_cast<char>(pixel & 0xFFu),
+                };
+                file.write(rgb.data(), static_cast<std::streamsize>(rgb.size()));
+            }
+        }
+
+        void dump_window_surfaces(const windows_emulator& win_emu, const std::filesystem::path& directory)
+        {
+            if (directory.empty())
+            {
+                return;
+            }
+
+            std::error_code error{};
+            std::filesystem::create_directories(directory, error);
+            for (const auto& [window_handle, surface] : win_emu.process.gdi_window_surfaces)
+            {
+                if (surface.width == 0 || surface.height == 0 || surface.pixels.empty())
+                {
+                    continue;
+                }
+
+                const auto path = directory / ("window-" + std::to_string(window_handle) + ".ppm");
+                write_ppm(path, surface.width, surface.height, {surface.pixels.data(), surface.pixels.size()});
+            }
+        }
+
 #ifndef OS_EMSCRIPTEN
         // Runs the process until it exits or is interrupted. Ctrl+Alt+Shift+S in its window saves it to the directory
         // meanwhile, and it keeps running.
         void run_with_snapshot_hotkey(windows_emulator& win_emu, const std::filesystem::path& directory,
-                                      const std::atomic_uint32_t& signals_received)
+                                      const std::atomic_uint32_t& signals_received, const uint64_t stop_after_ms)
         {
             snapshot::controller snapshots{win_emu,
                                            {},
@@ -547,12 +599,20 @@ namespace sogen
             std::mutex mutex{};
             std::condition_variable changed{};
             bool watching = true;
+            const auto deadline = stop_after_ms != 0
+                                      ? std::optional{std::chrono::steady_clock::now() + std::chrono::milliseconds(stop_after_ms)}
+                                      : std::nullopt;
             std::thread watcher([&] {
                 std::unique_lock lock(mutex);
                 while (watching)
                 {
+                    if (deadline && std::chrono::steady_clock::now() >= *deadline)
+                    {
+                        snapshots.stop();
+                        return;
+                    }
                     changed.wait_for(lock, std::chrono::milliseconds(50));
-                    if (signals_received > 0)
+                    if (signals_received > 0 || (deadline && std::chrono::steady_clock::now() >= *deadline))
                     {
                         snapshots.stop();
                         return;
@@ -642,7 +702,7 @@ namespace sogen
 #ifdef OS_EMSCRIPTEN
                     win_emu.start();
 #else
-                    run_with_snapshot_hotkey(win_emu, options.snapshot_directory, signals_received);
+                    run_with_snapshot_hotkey(win_emu, options.snapshot_directory, signals_received, options.stop_after_ms);
 #endif
                 }
 
@@ -736,7 +796,7 @@ namespace sogen
 
             const auto backend = options.backend ? *options.backend : backend_from_environment_for(*machine);
 
-            return backend != backend_type::hvf;
+            return backend != backend_type::hvf && backend != backend_type::kvm;
         }
 
 #ifdef __APPLE__
@@ -1264,6 +1324,7 @@ namespace sogen
             }
 
             const auto success = run_emulation(context, options);
+            dump_window_surfaces(*win_emu, options.dump_windows);
             if (registry_state && win_emu->process.exit_status.has_value())
             {
                 registry_state->save(win_emu->registry);
@@ -1374,6 +1435,8 @@ namespace sogen
             app.add_option("--report", options.report_path, "Write machine-readable analysis events to a file");
             app.add_option("--report-format", options.report_format, "Report format (supported: jsonl)")->capture_default_str();
             app.add_option("--stdout", options.stdout_path, "Write guest console output to a file");
+            app.add_option("--dump-windows", options.dump_windows, "Write the guest windows as PPM files after execution stops");
+            app.add_option("--stop-after-ms", options.stop_after_ms, "Stop execution after this many milliseconds");
             app.add_option("--whp-exec-hook", options.whp_execution_hook_mode, "WHP memory execution hook mode")
                 ->capture_default_str()
                 ->check(CLI::IsMember({"auto", "int3"}));
