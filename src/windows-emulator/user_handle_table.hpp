@@ -342,6 +342,8 @@ namespace sogen
                 return TYPE_ACCELTABLE;
             case handle_types::type::cursor:
                 return TYPE_CURSOR;
+            case handle_types::type::callproc:
+                return TYPE_CALLPROC;
             default:
                 throw std::runtime_error("Unhandled handle type!");
             }

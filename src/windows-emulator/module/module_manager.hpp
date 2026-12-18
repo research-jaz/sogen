@@ -157,6 +157,8 @@ namespace sogen
 
         void serialize(utils::buffer_serializer& buffer) const;
         void deserialize(utils::buffer_deserializer& buffer);
+        void capture_snapshot_runtime_state();
+        bool restore_snapshot_runtime_state();
 
         bool unmap(uint64_t address);
 
@@ -203,6 +205,8 @@ namespace sogen
         windows_guest_architecture native_architecture_{};
 
         module_map modules_{};
+        std::map<uint64_t, std::vector<std::optional<uint64_t>>> snapshot_first_executions_{};
+        bool snapshot_layout_changed_{true};
         // The modules lookups found last, newest first. Consecutive lookups often alternate between modules, such as a
         // syscall's stub and its caller.
         std::array<module_map::iterator, 4> recent_modules_{};

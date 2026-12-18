@@ -137,6 +137,7 @@ namespace sogen
             }
 
             entry->second.handler(c);
+            win_emu.schedule_after_syscall(vcpu);
 
             if (c.retrigger_syscall)
             {

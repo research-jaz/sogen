@@ -457,4 +457,38 @@ namespace sogen::test
         clock->advance(std::chrono::seconds(1));
         EXPECT_TRUE(is_signaled(restored, absolute));
     }
+
+    TEST(SerializationTest, SnapshotRestoreRestoresDirtyMemoryInPlaceAndFallsBackOnLayoutChange)
+    {
+        auto emu = create_empty_emulator();
+        emu.process.kusd.setup(emu.version, {}, std::nullopt, false);
+
+        const auto page_a = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const auto page_b = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        ASSERT_NE(page_a, 0u);
+        ASSERT_NE(page_b, 0u);
+
+        emu.emu().write_memory<uint64_t>(page_a, 0x1122334455667788ull);
+        emu.emu().write_memory<uint64_t>(page_b, 0xAABBCCDDEEFF0011ull);
+
+        emu.save_snapshot();
+
+        // Modify only page_a with identical memory layout -> exercises in-place dirty-page restore when supported.
+        emu.emu().write_memory<uint64_t>(page_a, 0xDEADBEEFCAFEBABEull);
+        EXPECT_EQ(emu.emu().read_memory<uint64_t>(page_a), 0xDEADBEEFCAFEBABEull);
+
+        emu.restore_snapshot();
+        EXPECT_EQ(emu.emu().read_memory<uint64_t>(page_a), 0x1122334455667788ull);
+        EXPECT_EQ(emu.emu().read_memory<uint64_t>(page_b), 0xAABBCCDDEEFF0011ull);
+
+        // Allocate extra memory to mutate the layout signature -> must fall back cleanly to full restore.
+        const auto extra = emu.memory.allocate_memory(0x2000, memory_permission::read_write);
+        ASSERT_NE(extra, 0u);
+        emu.emu().write_memory<uint64_t>(page_b, 0x123456789ABCDEF0ull);
+
+        emu.restore_snapshot();
+        EXPECT_EQ(emu.emu().read_memory<uint64_t>(page_a), 0x1122334455667788ull);
+        EXPECT_EQ(emu.emu().read_memory<uint64_t>(page_b), 0xAABBCCDDEEFF0011ull);
+        EXPECT_FALSE(emu.emu().has_memory_mapping(extra, 0x1000));
+    }
 } // namespace sogen::test

@@ -421,10 +421,33 @@ namespace sogen
                 throw std::runtime_error("Section view does not fit its saved section memory");
             }
         }
+        this->needs_restore_views_ = !this->views_.empty();
+    }
+
+    void section_view_manager::unmap_all_views(memory_manager& memory)
+    {
+        for (const auto address : this->views_ | std::views::keys)
+        {
+            (void)memory.release_memory(address, 0);
+        }
+
+        this->views_.clear();
+        this->storages_.clear();
+        this->file_storages_.clear();
+        this->kept_storages_.clear();
+        this->kept_bytes_ = 0;
+        this->restored_protections_.clear();
+        this->needs_restore_views_ = false;
     }
 
     void section_view_manager::restore_views(memory_manager& memory)
     {
+        if (!this->needs_restore_views_)
+        {
+            return;
+        }
+        this->needs_restore_views_ = false;
+
         for (const auto& [address, mapped] : this->views_)
         {
             const auto& stored = this->storages_.at(mapped.storage_id);
@@ -432,6 +455,179 @@ namespace sogen
         }
 
         this->restored_protections_.clear();
+    }
+
+    void section_view_manager::capture_snapshot(const memory_manager& memory)
+    {
+        this->snapshot_next_storage_id_ = this->next_storage_id_;
+        this->snapshot_storages_.clear();
+        for (const auto& [id, stored] : this->storages_)
+        {
+            snapshot_storage snap{
+                .size = stored.memory.size(),
+                .references = stored.references,
+                .file = stored.file,
+                .file_name = stored.file_name,
+                .stamp = stored.stamp,
+            };
+            for (size_t offset = 0; offset < stored.memory.size(); offset += snapshot_block_size)
+            {
+                const auto block_len = std::min(snapshot_block_size, stored.memory.size() - offset);
+                const auto block = std::span(stored.memory.data() + offset, block_len);
+                if (std::ranges::any_of(block, [](const uint8_t value) { return value != 0; }))
+                {
+                    snap.written_blocks.push_back(snapshot_block{
+                        .offset = offset,
+                        .data = std::vector<uint8_t>(block.begin(), block.end()),
+                    });
+                }
+            }
+            this->snapshot_storages_.emplace(id, std::move(snap));
+        }
+
+        this->snapshot_file_storages_ = this->file_storages_;
+        this->snapshot_kept_storages_ = this->kept_storages_;
+        this->snapshot_kept_bytes_ = this->kept_bytes_;
+        this->snapshot_views_ = this->views_;
+        this->snapshot_protections_.clear();
+        for (const auto address : this->views_ | std::views::keys)
+        {
+            this->snapshot_protections_[address] = memory.get_committed_regions(address);
+        }
+        this->has_snapshot_ = true;
+    }
+
+    bool section_view_manager::has_snapshot() const
+    {
+        return this->has_snapshot_;
+    }
+
+    void section_view_manager::prepare_restore_in_place(memory_manager& memory)
+    {
+        for (auto it = this->views_.begin(); it != this->views_.end();)
+        {
+            const auto snap_view = this->snapshot_views_.find(it->first);
+            const auto snap_storage = this->snapshot_storages_.find(it->second.storage_id);
+            const auto cur_storage = this->storages_.find(it->second.storage_id);
+            const bool keep = snap_view != this->snapshot_views_.end() && snap_view->second.storage_id == it->second.storage_id &&
+                              snap_view->second.offset == it->second.offset && snap_view->second.size == it->second.size &&
+                              snap_view->second.permissions == it->second.permissions && snap_storage != this->snapshot_storages_.end() &&
+                              cur_storage != this->storages_.end() && cur_storage->second.memory.size() == snap_storage->second.size;
+            if (keep)
+            {
+                ++it;
+                continue;
+            }
+
+            (void)memory.release_memory(it->first, 0);
+            it = this->views_.erase(it);
+        }
+
+        for (auto it = this->storages_.begin(); it != this->storages_.end();)
+        {
+            const auto snap_storage = this->snapshot_storages_.find(it->first);
+            if (snap_storage == this->snapshot_storages_.end() || it->second.memory.size() != snap_storage->second.size)
+            {
+                it = this->storages_.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    }
+
+    void section_view_manager::finish_restore_in_place(memory_manager& memory)
+    {
+        this->next_storage_id_ = this->snapshot_next_storage_id_;
+        this->file_storages_ = this->snapshot_file_storages_;
+        this->kept_storages_ = this->snapshot_kept_storages_;
+        this->kept_bytes_ = this->snapshot_kept_bytes_;
+        this->restored_protections_.clear();
+        this->needs_restore_views_ = false;
+
+        for (const auto& [id, snap] : this->snapshot_storages_)
+        {
+            auto entry = this->storages_.find(id);
+            if (entry == this->storages_.end())
+            {
+                auto& stored = this->storages_[id];
+                stored.memory = utils::shared_host_buffer{snap.size};
+                stored.references = snap.references;
+                stored.file = snap.file;
+                stored.file_name = snap.file_name;
+                stored.stamp = snap.stamp;
+                for (const auto& block : snap.written_blocks)
+                {
+                    std::memcpy(stored.memory.data() + block.offset, block.data.data(), block.data.size());
+                }
+                continue;
+            }
+
+            auto& stored = entry->second;
+            stored.references = snap.references;
+            stored.file = snap.file;
+            stored.file_name = snap.file_name;
+            stored.stamp = snap.stamp;
+            size_t block_index = 0;
+            for (size_t offset = 0; offset < snap.size; offset += snapshot_block_size)
+            {
+                const auto chunk_len = std::min(snapshot_block_size, snap.size - offset);
+                auto* const dst = stored.memory.data() + offset;
+                if (block_index < snap.written_blocks.size() && snap.written_blocks[block_index].offset == offset)
+                {
+                    const auto& block = snap.written_blocks[block_index++];
+                    if (std::memcmp(dst, block.data.data(), chunk_len) != 0)
+                    {
+                        std::memcpy(dst, block.data.data(), chunk_len);
+                    }
+                }
+                else
+                {
+                    const auto dst_span = std::span(dst, chunk_len);
+                    if (std::ranges::any_of(dst_span, [](const uint8_t value) { return value != 0; }))
+                    {
+                        std::memset(dst, 0, chunk_len);
+                    }
+                }
+            }
+        }
+
+        for (const auto& [address, mapped] : this->snapshot_views_)
+        {
+            const bool already_mapped = this->views_.contains(address);
+            const auto& saved_regions = this->snapshot_protections_.at(address);
+            if (!already_mapped)
+            {
+                const auto& stored = this->storages_.at(mapped.storage_id);
+                alias_view(memory, address, mapped, stored.memory.data(), stored.file_name, saved_regions);
+                this->views_.emplace(address, mapped);
+                continue;
+            }
+
+            const auto current_regions = memory.get_committed_regions(address);
+            const bool protections_match =
+                current_regions.size() == saved_regions.size() &&
+                std::equal(current_regions.begin(), current_regions.end(), saved_regions.begin(),
+                           [](const basic_memory_region<nt_memory_permission>& a, const basic_memory_region<nt_memory_permission>& b) {
+                               return a.start == b.start && a.length == b.length && a.permissions == b.permissions;
+                           });
+            if (!protections_match)
+            {
+                if (!memory.protect_memory(address, static_cast<size_t>(mapped.size), mapped.permissions, nullptr))
+                {
+                    throw std::runtime_error("Cannot restore the base protection of a section view");
+                }
+                for (const auto& region : saved_regions)
+                {
+                    if (region.permissions != mapped.permissions &&
+                        !memory.protect_memory(region.start, region.length, region.permissions, nullptr))
+                    {
+                        throw std::runtime_error("Cannot restore the protection of a section view");
+                    }
+                }
+            }
+        }
     }
 
     void section_view_manager::drop_reference(const std::map<uint64_t, storage>::iterator entry)

@@ -188,12 +188,18 @@ namespace sogen
         }
     }
 
-    void memory_manager::serialize_memory_state(utils::buffer_serializer& buffer, const bool is_snapshot) const
+    void memory_manager::serialize_memory_state(utils::buffer_serializer& buffer, const bool is_snapshot,
+                                                std::vector<snapshot_span>* spans) const
     {
         buffer.write_atomic(this->layout_version_);
         buffer.write(this->default_allocation_address_);
         buffer.write(this->dep_enabled_);
         buffer.write_map(this->reserved_regions_);
+
+        if (spans != nullptr)
+        {
+            spans->clear();
+        }
 
         if (is_snapshot)
         {
@@ -212,6 +218,305 @@ namespace sogen
                 buffer.write_chunked(region.second.length, [&](const size_t offset, const std::span<std::byte> chunk) {
                     this->read_memory(region.first + offset, chunk.data(), chunk.size());
                 });
+
+                if (spans != nullptr)
+                {
+                    spans->push_back(snapshot_span{
+                        .address = region.first,
+                        .length = region.second.length,
+                        .data_offset = buffer.size() - region.second.length,
+                        .permissions = this->get_effective_permissions(region.second.permissions),
+                    });
+                }
+            }
+        }
+    }
+
+    uint64_t memory_manager::get_layout_signature() const
+    {
+        uint64_t hash = 1469598103934665603ULL;
+        const auto mix_bytes = [&](const void* data, const size_t size) {
+            const auto* bytes = static_cast<const uint8_t*>(data);
+            for (size_t i = 0; i < size; ++i)
+            {
+                hash ^= bytes[i];
+                hash *= 1099511628211ULL;
+            }
+        };
+        const auto mix = [&]<typename T>(const T& value) { mix_bytes(&value, sizeof(value)); };
+
+        mix(this->reserved_regions_.size());
+        for (const auto& [address, region] : this->reserved_regions_)
+        {
+            mix(address);
+            mix(region.length);
+            mix(region.initial_permission);
+            mix(region.kind);
+            mix(region.mapped_filename.size());
+            mix_bytes(region.mapped_filename.data(), region.mapped_filename.size() * sizeof(char16_t));
+            mix(region.committed_regions.size());
+            for (const auto& [committed_address, committed] : region.committed_regions)
+            {
+                mix(committed_address);
+                mix(committed.length);
+                mix(committed.permissions);
+            }
+        }
+        return hash;
+    }
+
+    void memory_manager::capture_snapshot_layout()
+    {
+        this->snapshot_layout_version_ = this->layout_version_.load();
+        this->snapshot_default_allocation_address_ = this->default_allocation_address_;
+        this->snapshot_dep_enabled_ = this->dep_enabled_;
+        this->snapshot_reserved_regions_.clear();
+        for (const auto& [address, region] : this->reserved_regions_)
+        {
+            if (region.kind != memory_region_kind::mmio)
+            {
+                this->snapshot_reserved_regions_.emplace(address, region);
+            }
+        }
+        this->has_snapshot_layout_ = true;
+    }
+
+    bool memory_manager::can_restore_memory_in_place(const std::span<const snapshot_span> snapshot_spans) const
+    {
+        return std::ranges::all_of(snapshot_spans,
+                                   [&](const snapshot_span& span) { return this->memory_->has_memory_mapping(span.address, span.length); });
+    }
+
+    bool memory_manager::restore_snapshot_memory_in_place(const std::span<const std::byte> snapshot,
+                                                          const std::span<const snapshot_span> snapshot_spans,
+                                                          const uint64_t expected_layout_signature)
+    {
+        if (!this->has_snapshot_layout_ || this->dep_enabled_ != this->snapshot_dep_enabled_)
+        {
+            return false;
+        }
+
+        if (this->get_layout_signature() == expected_layout_signature)
+        {
+            this->restore_dirty_memory(snapshot, snapshot_spans);
+            return true;
+        }
+
+        const auto reserved_regions_equal = [](const reserved_region& lhs, const reserved_region& rhs) {
+            if (lhs.length != rhs.length || lhs.initial_permission != rhs.initial_permission || lhs.kind != rhs.kind ||
+                lhs.committed_regions.size() != rhs.committed_regions.size() || lhs.mapped_filename != rhs.mapped_filename)
+            {
+                return false;
+            }
+            return std::equal(lhs.committed_regions.begin(), lhs.committed_regions.end(), rhs.committed_regions.begin(),
+                              [](const auto& a, const auto& b) {
+                                  return a.first == b.first && a.second.length == b.second.length &&
+                                         a.second.permissions == b.second.permissions;
+                              });
+        };
+
+        // Identify changed/post-snapshot non-MMIO regions and unmap committed ranges not in the snapshot.
+        std::vector<std::pair<uint64_t, size_t>> to_unmap{};
+        std::vector<uint64_t> regions_to_erase{};
+        std::unordered_set<uint64_t> unchanged_snapshot_bases{};
+        unchanged_snapshot_bases.reserve(this->snapshot_reserved_regions_.size());
+
+        size_t span_cursor = 0;
+        for (const auto& [base, reserved] : this->reserved_regions_)
+        {
+            if (reserved.kind == memory_region_kind::mmio)
+            {
+                continue;
+            }
+
+            if (const auto snap_it = this->snapshot_reserved_regions_.find(base);
+                snap_it != this->snapshot_reserved_regions_.end() && reserved_regions_equal(reserved, snap_it->second))
+            {
+                unchanged_snapshot_bases.insert(base);
+                continue;
+            }
+
+            regions_to_erase.push_back(base);
+
+            for (const auto& [committed_start, committed] : reserved.committed_regions)
+            {
+                const auto committed_end = committed_start + committed.length;
+                auto cursor = committed_start;
+
+                while (span_cursor < snapshot_spans.size() &&
+                       snapshot_spans[span_cursor].address + snapshot_spans[span_cursor].length <= committed_start)
+                {
+                    ++span_cursor;
+                }
+
+                for (auto idx = span_cursor; idx < snapshot_spans.size() && snapshot_spans[idx].address < committed_end; ++idx)
+                {
+                    const auto span_start = snapshot_spans[idx].address;
+                    const auto span_end = span_start + snapshot_spans[idx].length;
+                    if (cursor < span_start)
+                    {
+                        to_unmap.emplace_back(cursor, static_cast<size_t>(span_start - cursor));
+                    }
+                    cursor = (std::max)(cursor, (std::min)(committed_end, span_end));
+                }
+
+                if (cursor < committed_end)
+                {
+                    to_unmap.emplace_back(cursor, static_cast<size_t>(committed_end - cursor));
+                }
+            }
+        }
+
+        for (const auto& [addr, len] : to_unmap)
+        {
+            this->unmap_memory(addr, len);
+        }
+
+        // Unmapping post-snapshot regions first frees their host address space and dirty-page metadata,
+        // so restoring dirty pages that remain mapped does not allocate while the address space is full.
+        this->restore_dirty_memory(snapshot, snapshot_spans);
+
+        // Remap any snapshot spans in missing/changed regions and restore changed protections.
+        constexpr size_t page_size = 0x1000;
+        std::vector<uint64_t> regions_to_restore{};
+        for (const auto& [snap_base, snap_region] : this->snapshot_reserved_regions_)
+        {
+            if (unchanged_snapshot_bases.contains(snap_base))
+            {
+                continue;
+            }
+
+            regions_to_restore.push_back(snap_base);
+
+            const auto snap_end = snap_base + snap_region.length;
+            auto span_it = std::lower_bound(snapshot_spans.begin(), snapshot_spans.end(), snap_base,
+                                            [](const snapshot_span& s, const uint64_t addr) { return s.address < addr; });
+            for (; span_it != snapshot_spans.end() && span_it->address < snap_end; ++span_it)
+            {
+                const auto& span = *span_it;
+                if (span.data_offset > snapshot.size() || span.length > snapshot.size() - span.data_offset)
+                {
+                    throw std::runtime_error("Memory snapshot span is out of bounds");
+                }
+
+                if (this->memory_->has_memory_mapping(span.address, span.length))
+                {
+                    const auto current_info = this->get_region_info(span.address);
+                    const bool exact_perm = current_info.is_committed && current_info.length >= span.length &&
+                                            this->get_effective_permissions(current_info.permissions) == span.permissions;
+                    if (!exact_perm)
+                    {
+                        this->apply_memory_protection(span.address, span.length, span.permissions);
+                    }
+                    continue;
+                }
+
+                for (size_t offset = 0; offset < span.length; offset += page_size)
+                {
+                    const auto page = span.address + offset;
+                    if (this->memory_->has_memory_mapping(page, page_size))
+                    {
+                        this->unmap_memory(page, page_size);
+                    }
+                }
+
+                this->map_memory(span.address, span.length, span.permissions);
+                this->write_memory(span.address, snapshot.data() + span.data_offset, span.length);
+            }
+        }
+
+        for (const auto base : regions_to_erase)
+        {
+            this->reserved_regions_.erase(base);
+        }
+        for (const auto base : regions_to_restore)
+        {
+            this->reserved_regions_.emplace(base, this->snapshot_reserved_regions_.at(base));
+        }
+        this->layout_version_.store(this->snapshot_layout_version_);
+        this->default_allocation_address_ = this->snapshot_default_allocation_address_;
+        this->dep_enabled_ = this->snapshot_dep_enabled_;
+        return true;
+    }
+
+    void memory_manager::restore_dirty_memory(const std::span<const std::byte> snapshot,
+                                              const std::span<const snapshot_span> snapshot_spans)
+    {
+        constexpr size_t page_size = 0x1000;
+        std::vector<uint64_t> dirty_addresses{};
+        if (this->memory_->get_dirty_page_addresses(dirty_addresses))
+        {
+            std::ranges::sort(dirty_addresses);
+            dirty_addresses.erase(std::unique(dirty_addresses.begin(), dirty_addresses.end()), dirty_addresses.end());
+
+            size_t span_index{};
+            for (size_t dirty_index = 0; dirty_index < dirty_addresses.size();)
+            {
+                const auto range_start = dirty_addresses[dirty_index];
+                auto range_end = range_start + page_size;
+                ++dirty_index;
+                while (dirty_index < dirty_addresses.size() && dirty_addresses[dirty_index] == range_end)
+                {
+                    range_end += page_size;
+                    ++dirty_index;
+                }
+
+                while (span_index < snapshot_spans.size() &&
+                       snapshot_spans[span_index].address + snapshot_spans[span_index].length <= range_start)
+                {
+                    ++span_index;
+                }
+
+                for (auto index = span_index; index < snapshot_spans.size() && snapshot_spans[index].address < range_end; ++index)
+                {
+                    const auto& span = snapshot_spans[index];
+                    if (span.data_offset > snapshot.size() || span.length > snapshot.size() - span.data_offset)
+                    {
+                        throw std::runtime_error("Memory snapshot span is out of bounds");
+                    }
+
+                    const auto start = (std::max)(range_start, span.address);
+                    const auto end = (std::min)(range_end, span.address + span.length);
+                    if (start < end)
+                    {
+                        this->write_memory(start, snapshot.data() + span.data_offset + start - span.address, end - start);
+                    }
+                }
+            }
+            return;
+        }
+
+        std::vector<uint8_t> dirty_pages{};
+        for (const auto& span : snapshot_spans)
+        {
+            if (span.data_offset > snapshot.size() || span.length > snapshot.size() - span.data_offset)
+            {
+                throw std::runtime_error("Memory snapshot span is out of bounds");
+            }
+
+            const auto pages = (span.length + page_size - 1) / page_size;
+            dirty_pages.resize(pages);
+            if (!this->memory_->get_dirty_pages(span.address, pages, dirty_pages.data()))
+            {
+                this->write_memory(span.address, snapshot.data() + span.data_offset, span.length);
+                continue;
+            }
+
+            for (size_t offset = 0; offset < span.length;)
+            {
+                if (dirty_pages[offset / page_size] == 0)
+                {
+                    offset += (std::min)(page_size - offset % page_size, span.length - offset);
+                    continue;
+                }
+
+                const auto run_start = offset;
+                do
+                {
+                    offset += (std::min)(page_size - offset % page_size, span.length - offset);
+                } while (offset < span.length && dirty_pages[offset / page_size] != 0);
+
+                this->write_memory(span.address + run_start, snapshot.data() + span.data_offset + run_start, offset - run_start);
             }
         }
     }
@@ -787,7 +1092,15 @@ namespace sogen
 
         if (!reserve_only)
         {
-            this->map_memory(address, size, this->get_effective_permissions(permissions));
+            try
+            {
+                this->map_memory(address, size, this->get_effective_permissions(permissions));
+            }
+            catch (const std::bad_alloc&)
+            {
+                this->reserved_regions_.erase(entry);
+                return false;
+            }
             entry->second.committed_regions[address] = committed_region{
                 .length = size,
                 .permissions = permissions,
@@ -847,50 +1160,71 @@ namespace sogen
         auto& committed_regions = entry->second.committed_regions;
         split_regions(committed_regions, {address, end});
 
-        uint64_t last_region_start{};
-        const committed_region* last_region{nullptr};
-
         const auto effective_permission = this->get_effective_permissions(permissions);
 
-        for (auto& sub_region : committed_regions)
+        std::vector<std::pair<uint64_t, size_t>> gaps_to_map{};
+        uint64_t cursor = address;
+        for (const auto& [sub_start, sub_region] : committed_regions)
         {
-            if (sub_region.first >= end)
+            if (sub_start >= end)
             {
                 break;
             }
 
-            const auto sub_region_end = sub_region.first + sub_region.second.length;
-            if (sub_region.first >= address && sub_region_end <= end)
+            const auto sub_end = sub_start + sub_region.length;
+            if (sub_start >= address && sub_end <= end)
             {
-                const auto map_start = last_region ? (last_region_start + last_region->length) : address;
-                const auto map_length = sub_region.first - map_start;
-
-                if (map_length > 0)
+                if (sub_start > cursor)
                 {
-                    this->map_memory(map_start, static_cast<size_t>(map_length), effective_permission);
-                    committed_regions[map_start] = committed_region{
-                        .length = static_cast<size_t>(map_length),
-                        .permissions = permissions,
-                    };
+                    gaps_to_map.emplace_back(cursor, static_cast<size_t>(sub_start - cursor));
                 }
+                cursor = sub_end;
+            }
+        }
+        if (cursor < end)
+        {
+            gaps_to_map.emplace_back(cursor, static_cast<size_t>(end - cursor));
+        }
 
+        size_t mapped_count = 0;
+        try
+        {
+            for (const auto& [map_start, map_length] : gaps_to_map)
+            {
+                this->map_memory(map_start, map_length, effective_permission);
+                ++mapped_count;
+            }
+        }
+        catch (const std::bad_alloc&)
+        {
+            for (size_t i = 0; i < mapped_count; ++i)
+            {
+                this->unmap_memory(gaps_to_map[i].first, gaps_to_map[i].second);
+            }
+            merge_regions(committed_regions);
+            return false;
+        }
+
+        for (auto& [sub_start, sub_region] : committed_regions)
+        {
+            if (sub_start >= end)
+            {
+                break;
+            }
+
+            const auto sub_end = sub_start + sub_region.length;
+            if (sub_start >= address && sub_end <= end)
+            {
                 // Update protection for existing committed region when re-committing
-                this->apply_memory_protection(sub_region.first, sub_region.second.length, effective_permission);
-                sub_region.second.permissions = permissions;
-
-                last_region_start = sub_region.first;
-                last_region = &sub_region.second;
+                this->apply_memory_protection(sub_start, sub_region.length, effective_permission);
+                sub_region.permissions = permissions;
             }
         }
 
-        if (!last_region || (last_region_start + last_region->length) < end)
+        for (const auto& [map_start, map_length] : gaps_to_map)
         {
-            const auto map_start = last_region ? (last_region_start + last_region->length) : address;
-            const auto map_length = end - map_start;
-
-            this->map_memory(map_start, static_cast<size_t>(map_length), effective_permission);
             committed_regions[map_start] = committed_region{
-                .length = static_cast<size_t>(map_length),
+                .length = map_length,
                 .permissions = permissions,
             };
         }

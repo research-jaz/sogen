@@ -75,8 +75,9 @@ namespace sogen
             log_hard_error(c, error_status, number_of_parameters, unicode_string_parameter_mask, parameters);
 
             c.proc.mark_exited(c.win_emu, error_status);
+            c.win_emu.callbacks.on_hard_error(error_status);
             c.win_emu.callbacks.on_exception();
-            c.emu.stop();
+            c.win_emu.stop_from_vcpu(c.emu);
 
             return STATUS_SUCCESS;
         }
@@ -140,8 +141,9 @@ namespace sogen
             }
 
             c.proc.mark_exited(c.win_emu, record.ExceptionCode);
+            c.win_emu.callbacks.on_unhandled_exception(record.ExceptionCode, record.ExceptionAddress);
             c.win_emu.callbacks.on_exception();
-            c.emu.stop();
+            c.win_emu.stop_from_vcpu(c.emu);
 
             return STATUS_SUCCESS;
         }

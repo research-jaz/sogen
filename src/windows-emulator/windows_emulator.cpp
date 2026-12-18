@@ -1046,6 +1046,21 @@ namespace sogen
 
     windows_emulator::~windows_emulator()
     {
+        if (this->interrupt_worker_.thread.joinable())
+        {
+            kusd_clock* active_clock = nullptr;
+            {
+                const std::scoped_lock lock(this->interrupt_worker_.mutex);
+                this->interrupt_worker_.shutdown.store(true, std::memory_order_release);
+                active_clock = this->interrupt_worker_.clock;
+            }
+            if (active_clock != nullptr)
+            {
+                active_clock->stop();
+            }
+            this->interrupt_worker_.cv.notify_all();
+            this->interrupt_worker_.thread.join();
+        }
         this->process.abandon_shared_mutants();
     }
 
@@ -1127,6 +1142,34 @@ namespace sogen
         vcpu.cpu.stop();
     }
 
+    void windows_emulator::schedule_after_syscall(vcpu_context& vcpu)
+    {
+        this->kernel_lock_.assert_held();
+
+        constexpr size_t syscall_quantum = 128;
+        if (vcpu.switch_thread || ++vcpu.syscalls_since_schedule < syscall_quantum)
+        {
+            return;
+        }
+
+        vcpu.syscalls_since_schedule = 0;
+        for (auto& [_, thread] : this->process.threads)
+        {
+            if (&thread == vcpu.active_thread || thread.is_terminated() || thread.registers_in_transit ||
+                thread.pending_register_accesses != 0 || !thread.is_thread_ready(*this))
+            {
+                continue;
+            }
+
+            const auto* running_vcpu = find_vcpu_running_thread(*this, thread);
+            if (running_vcpu == nullptr || running_vcpu == &vcpu)
+            {
+                this->yield_thread(vcpu);
+                return;
+            }
+        }
+    }
+
     bool windows_emulator::perform_thread_switch(vcpu_context& vcpu)
     {
         std::unique_lock lock(this->kernel_lock_);
@@ -1185,6 +1228,40 @@ namespace sogen
                 }
             }
 
+            if (this->run_deadline_ && std::chrono::steady_clock::now() >= *this->run_deadline_)
+            {
+                this->should_stop = true;
+                vcpu.switch_thread = needed_switch;
+                return false;
+            }
+
+            if (this->callbacks.on_idle && this->callbacks.on_idle())
+            {
+                this->should_stop = true;
+                vcpu.switch_thread = needed_switch;
+                return false;
+            }
+
+            std::optional<utils::clock::steady_time_point> fast_forward_deadline{};
+            if (!this->use_relative_time_ && this->fast_forward_idle_time_)
+            {
+                auto has_host_condition = false;
+                for (const auto& [_, thread] : this->process.threads)
+                {
+                    has_host_condition |= static_cast<bool>(thread.await_host_condition) || thread.awaits_restored_host_condition;
+                    constexpr auto infinite = utils::clock::steady_time_point::min();
+                    if (thread.await_time && *thread.await_time != infinite &&
+                        (!fast_forward_deadline || *thread.await_time < *fast_forward_deadline))
+                    {
+                        fast_forward_deadline = *thread.await_time;
+                    }
+                }
+                if (has_host_condition)
+                {
+                    fast_forward_deadline.reset();
+                }
+            }
+
             ++this->idle_vcpus_;
 
             // Idle: nothing is ready. Release the kernel lock while pumping UI events
@@ -1201,6 +1278,16 @@ namespace sogen
             if (this->use_relative_time_)
             {
                 this->executed_instructions_ += MAX_INSTRUCTIONS_PER_TIME_SLICE;
+            }
+            else if (fast_forward_deadline)
+            {
+                const auto now = this->clock_->steady_now();
+                const auto target = (std::max)(*fast_forward_deadline, now) + utils::clock::steady_duration{1};
+                const auto delta = target - now;
+                const auto counter_delta =
+                    (std::max)(uint64_t{1},
+                               static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(delta).count()) / uint64_t{100});
+                this->clock_->continue_time_at(target, this->clock_->timestamp_counter() + counter_delta);
             }
             else
             {
@@ -1432,7 +1519,7 @@ namespace sogen
         ++this->executed_instructions_;
         ++this->process.accumulated_thread_cycles;
         const auto thread_insts = ++thread.executed_instructions;
-        if (thread_insts % MAX_INSTRUCTIONS_PER_TIME_SLICE == 0)
+        if (thread_insts % MAX_INSTRUCTIONS_PER_TIME_SLICE == 0 && address <= this->highest_user_address())
         {
             this->yield_thread(vcpu);
         }
@@ -1650,17 +1737,21 @@ namespace sogen
                 // A fault on a null/near-null address is almost always a call through a null function
                 // pointer (e.g. a Vulkan entry point the shim doesn't implement). Log the caller's
                 // return address so the missing function's call site can be identified.
-                if (x64 && address < 0x1000)
+                if (x64 && operation == memory_operation::exec && address < 0x1000)
                 {
                     const auto is_32bit = is_32bit_code_segment(*x64);
                     const uint64_t sp = is_32bit ? x64->reg<uint32_t>(x86_register::esp) : x64->read_stack_pointer();
                     uint64_t return_address = 0;
                     if (x64->try_read_memory(sp, &return_address, is_32bit ? sizeof(uint32_t) : sizeof(uint64_t)))
                     {
+                        const auto fault_rip = x64->read_instruction_pointer();
+                        const auto* fault_mod = this->mod_manager.find_by_address(fault_rip);
                         const auto* mod = this->mod_manager.find_by_address(return_address);
-                        this->log.error("Null-pointer call to 0x%llx; caller return address 0x%llx (%s+0x%llx)\n",
-                                        static_cast<unsigned long long>(address), static_cast<unsigned long long>(return_address),
-                                        mod ? mod->name.c_str() : "?",
+                        this->log.error("Null-pointer call to 0x%llx at 0x%llx (%s+0x%llx); caller return address 0x%llx (%s+0x%llx)\n",
+                                        static_cast<unsigned long long>(address), static_cast<unsigned long long>(fault_rip),
+                                        fault_mod ? fault_mod->name.c_str() : "?",
+                                        static_cast<unsigned long long>(fault_mod ? fault_rip - fault_mod->image_base : fault_rip),
+                                        static_cast<unsigned long long>(return_address), mod ? mod->name.c_str() : "?",
                                         static_cast<unsigned long long>(mod ? return_address - mod->image_base : return_address));
                     }
                 }
@@ -2087,9 +2178,11 @@ namespace sogen
         }
     }
 
-    void windows_emulator::start(size_t count)
+    void windows_emulator::start(size_t count, const std::optional<std::chrono::steady_clock::time_point> deadline)
     {
         this->should_stop = false;
+        this->run_deadline_ = deadline;
+        const auto clear_deadline = utils::finally([this] { this->run_deadline_.reset(); });
         this->last_stop_reason_ = stop_reason::none;
         this->last_stop_detail_.clear();
         this->setup_process_if_necessary();
@@ -2114,14 +2207,12 @@ namespace sogen
         const auto start_instructions = this->executed_instructions_;
         const auto target_instructions = start_instructions + count;
 
-        kusd_clock interrupt_clock{this->process.kusd, this->uses_instruction_precision(), this->use_relative_time_, this->emu()};
-        std::thread interrupt_thread{};
+        bool interrupt_started = false;
         std::vector<std::thread> workers{};
         std::atomic<uint32_t> active_workers{0};
 
         const auto _ = utils::finally([&] {
             this->should_stop = true;
-            interrupt_clock.stop();
 
             for (uint32_t i = 0; i < this->vcpu_count_; ++i)
             {
@@ -2136,55 +2227,172 @@ namespace sogen
                 }
             }
 
-            if (interrupt_thread.joinable())
+            if (interrupt_started)
             {
-                interrupt_thread.join();
+                auto& w = this->interrupt_worker_;
+                w.active.store(false, std::memory_order_seq_cst);
+                while (w.in_critical.load(std::memory_order_seq_cst))
+                {
+                    std::this_thread::yield();
+                }
             }
         });
 
         const bool preempt_vcpus = !this->uses_instruction_precision() && this->emu().get_guest_cpu(0).is_stop_thread_safe();
         if (preempt_vcpus)
         {
-            // Between its preemptions the interrupt thread also rewrites a plain KUSD at every clock interval (kusd_clock). The
-            // interval is the timer resolution, read under the lock before the first wait and at each preemption.
-            interrupt_thread = std::thread([&] {
-                constexpr auto preemption_period = std::chrono::milliseconds(20);
-                auto next_preemption = std::chrono::steady_clock::now() + preemption_period;
-                ULONG clock_interval = [this] {
-                    const std::scoped_lock kernel_lock(this->kernel_lock_);
-                    return this->process.current_timer_resolution();
-                }();
+            // Keep one free-running watchdog thread per emulator instance with Dekker synchronization
+            // so fast iterations (<20 ms) incur zero mutex locks, futex wakeups, or exit handshakes.
+            constexpr auto preemption_period = std::chrono::milliseconds(20);
+            auto& w = this->interrupt_worker_;
+            const int64_t deadline_ns =
+                deadline ? std::chrono::duration_cast<std::chrono::nanoseconds>(deadline->time_since_epoch()).count() : 0;
+            w.deadline_ns.store(deadline_ns, std::memory_order_relaxed);
+            w.run_generation.fetch_add(1, std::memory_order_relaxed);
+            w.active.store(true, std::memory_order_seq_cst);
 
-                while (!this->should_stop)
-                {
-                    interrupt_clock.wait_until(next_preemption, clock_interval);
-
-                    if (this->should_stop)
+            if (!w.thread.joinable())
+            {
+                w.thread = std::thread([this] {
+                    auto& iw = this->interrupt_worker_;
+                    kusd_clock clock{this->process.kusd, this->uses_instruction_precision(), this->use_relative_time_, this->emu()};
+                    const bool plain_kusd = !this->process.kusd.traps_reads();
                     {
-                        break;
+                        const std::scoped_lock lock(iw.mutex);
+                        iw.clock = &clock;
                     }
 
-                    next_preemption = std::chrono::steady_clock::now() + preemption_period;
-                    this->page_protection_check_due_ = true;
+                    constexpr auto period = std::chrono::milliseconds(20);
+                    constexpr uint32_t max_idle_ticks = 10;
+                    uint32_t idle_ticks = 0;
+                    ULONG clock_interval = 156250;
 
-                    // Under the kernel lock so this switch_thread/stop() pair can't straddle a vCPU's
-                    // own scheduling step: perform_thread_switch consumes switch_thread (exchange to
-                    // false) under the lock, and a preemption whose switch request lands before that
-                    // consume while its stop() only lands inside the next quantum surfaces there as a
-                    // stop with no pending switch - the exact shape of a fatal wind-down, tearing the
-                    // whole run off at a random parked rip. Serialized against the scheduler, the pair
-                    // lands either fully before the consume (plain early switch) or fully inside the
-                    // running quantum (ordinary preemption), never split across it.
-                    const std::scoped_lock kernel_lock(this->kernel_lock_);
-                    clock_interval = this->process.current_timer_resolution();
-                    for (uint32_t i = 0; i < this->vcpu_count_; ++i)
+                    while (!iw.shutdown.load(std::memory_order_acquire))
                     {
-                        auto& v = this->vcpu(i);
-                        v.switch_thread = true;
-                        v.cpu.stop();
+                        try
+                        {
+                            if (!iw.active.load(std::memory_order_acquire))
+                            {
+                                if (++idle_ticks >= max_idle_ticks)
+                                {
+                                    std::unique_lock lock(iw.mutex);
+                                    iw.sleeping.store(true, std::memory_order_release);
+                                    iw.cv.wait(lock, [&] {
+                                        return iw.shutdown.load(std::memory_order_acquire) || iw.active.load(std::memory_order_acquire);
+                                    });
+                                    iw.sleeping.store(false, std::memory_order_release);
+                                    idle_ticks = 0;
+                                    continue;
+                                }
+                                std::unique_lock lock(iw.mutex);
+                                iw.cv.wait_for(lock, period, [&] { return iw.shutdown.load(std::memory_order_acquire); });
+                                continue;
+                            }
+
+                            idle_ticks = 0;
+                            const auto slept_gen = iw.run_generation.load(std::memory_order_relaxed);
+                            const auto now = std::chrono::steady_clock::now();
+                            auto wake = now + period;
+                            const auto current_deadline_ns = iw.deadline_ns.load(std::memory_order_relaxed);
+                            if (current_deadline_ns != 0)
+                            {
+                                const auto dl = std::chrono::steady_clock::time_point{std::chrono::nanoseconds{current_deadline_ns}};
+                                if (dl < wake)
+                                {
+                                    wake = dl;
+                                }
+                            }
+
+                            if (plain_kusd)
+                            {
+                                clock.wait_until(wake, clock_interval);
+                            }
+                            else
+                            {
+                                std::unique_lock lock(iw.mutex);
+                                iw.cv.wait_until(lock, wake, [&] {
+                                    if (iw.shutdown.load(std::memory_order_acquire))
+                                    {
+                                        return true;
+                                    }
+                                    const auto new_dl = iw.deadline_ns.load(std::memory_order_relaxed);
+                                    return new_dl != 0 && new_dl != current_deadline_ns &&
+                                           std::chrono::steady_clock::time_point{std::chrono::nanoseconds{new_dl}} < wake;
+                                });
+                            }
+
+                            if (iw.shutdown.load(std::memory_order_acquire))
+                            {
+                                break;
+                            }
+
+                            if (!iw.active.load(std::memory_order_relaxed))
+                            {
+                                continue;
+                            }
+
+                            iw.in_critical.store(true, std::memory_order_seq_cst);
+                            if (!iw.active.load(std::memory_order_seq_cst) || this->should_stop)
+                            {
+                                iw.in_critical.store(false, std::memory_order_release);
+                                continue;
+                            }
+
+                            const auto active_deadline_ns = iw.deadline_ns.load(std::memory_order_relaxed);
+                            const auto active_gen = iw.run_generation.load(std::memory_order_relaxed);
+                            const auto now_ns =
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                                    .count();
+
+                            if (active_deadline_ns != 0 && now_ns >= active_deadline_ns)
+                            {
+                                this->stop();
+                            }
+                            else if (active_gen == slept_gen)
+                            {
+                                this->page_protection_check_due_ = true;
+
+                                // Under the kernel lock so this switch_thread/stop() pair can't straddle a vCPU's
+                                // own scheduling step: perform_thread_switch consumes switch_thread (exchange to
+                                // false) under the lock, and a preemption whose switch request lands before that
+                                // consume while its stop() only lands inside the next quantum surfaces there as a
+                                // stop with no pending switch - the exact shape of a fatal wind-down, tearing the
+                                // whole run off at a random parked rip. Serialized against the scheduler, the pair
+                                // lands either fully before the consume (plain early switch) or fully inside the
+                                // running quantum (ordinary preemption), never split across it.
+                                const std::scoped_lock kernel_lock(this->kernel_lock_);
+                                clock_interval = this->process.current_timer_resolution();
+                                for (uint32_t i = 0; i < this->vcpu_count_; ++i)
+                                {
+                                    auto& v = this->vcpu(i);
+                                    v.switch_thread = true;
+                                    v.cpu.stop();
+                                }
+                            }
+
+                            iw.in_critical.store(false, std::memory_order_release);
+                        }
+                        catch (...)
+                        {
+                            // Host allocation failures while the process is near its RLIMIT_AS must not turn into
+                            // an uncaught exception on the watchdog thread (std::terminate kills the whole worker).
+                            iw.in_critical.store(false, std::memory_order_release);
+                            std::this_thread::sleep_for(period);
+                        }
                     }
-                }
-            });
+
+                    const std::scoped_lock lock(iw.mutex);
+                    iw.clock = nullptr;
+                });
+            }
+            else if (w.sleeping.load(std::memory_order_acquire) ||
+                     (deadline && *deadline < std::chrono::steady_clock::now() + preemption_period))
+            {
+                const std::scoped_lock lock(w.mutex);
+                w.cv.notify_one();
+            }
+
+            interrupt_started = true;
         }
 
         if (this->vcpu_count_ > 1)
@@ -2213,6 +2421,10 @@ namespace sogen
 
             while (active_workers.load() > 0)
             {
+                if (deadline && std::chrono::steady_clock::now() >= *deadline)
+                {
+                    this->stop();
+                }
                 this->ui_backend_->pump_events();
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
@@ -2230,6 +2442,12 @@ namespace sogen
 
         while (!this->should_stop)
         {
+            if (deadline && std::chrono::steady_clock::now() >= *deadline)
+            {
+                this->should_stop = true;
+                break;
+            }
+
             lock.unlock();
             this->ui_backend_->pump_events();
             this->debugger_.run_pending_tasks(vcpu.cpu.index());
@@ -3246,6 +3464,18 @@ namespace sogen
         }
     }
 
+    void windows_emulator::stop_from_vcpu(guest_cpu& current_cpu)
+    {
+        {
+            const std::lock_guard lock{this->idle_wakeup_mutex_};
+            this->should_stop = true;
+        }
+
+        this->idle_wakeup_cv_.notify_all();
+        this->thread_registers_saved_.notify_all();
+        current_cpu.stop();
+    }
+
     bool windows_emulator::signal_event(event& e)
     {
         const auto shared = e.shared.has_value();
@@ -3700,18 +3930,43 @@ namespace sogen
         buffer.write_atomic(this->vcpus_[0]->switch_thread);
 
         this->version.serialize(buffer);
+        const auto registry_offset = buffer.size();
         this->registry.serialize_runtime_state(buffer);
+        this->process_snapshot_registry_size_ = buffer.size() - registry_offset;
+        this->registry.clear_runtime_state_dirty();
 
         // Snapshot path still uses regular backend state serialization.
         // Backend snapshot mode (is_snapshot=true) is not reliable yet.
         this->emu().serialize_state(buffer, false);
-        this->memory.serialize_memory_state(buffer, false);
+
+        const auto memory_offset = buffer.size();
+        this->memory.serialize_memory_state(buffer, false, &this->process_snapshot_memory_spans_);
+        this->process_snapshot_memory_size_ = buffer.size() - memory_offset;
+        this->process_snapshot_memory_layout_signature_ = this->memory.get_layout_signature();
+        this->memory.capture_snapshot_layout();
+
+        const auto modules_offset = buffer.size();
         this->mod_manager.serialize(buffer);
+        this->process_snapshot_modules_size_ = buffer.size() - modules_offset;
+        this->mod_manager.capture_snapshot_runtime_state();
+
+        const auto dispatcher_offset = buffer.size();
         this->dispatcher.serialize(buffer);
-        this->process.serialize(buffer, this->vcpus_[0]->active_thread);
+        this->process_snapshot_dispatcher_size_ = buffer.size() - dispatcher_offset;
+        process_context::snapshot_surface_spans surface_spans{};
+        this->process.serialize(buffer, this->vcpus_[0]->active_thread, &surface_spans);
+        this->process.capture_snapshot_surfaces(surface_spans);
+        const auto section_views_offset = buffer.size();
         this->process.section_views.serialize(buffer, this->memory);
+        this->process_snapshot_section_views_size_ = buffer.size() - section_views_offset;
+        this->process.section_views.capture_snapshot(this->memory);
 
         this->process_snapshot_ = buffer.move_buffer();
+        this->process_snapshot_dirty_tracking_ = this->memory.enable_dirty_page_tracking();
+        if (this->process_snapshot_dirty_tracking_)
+        {
+            this->memory.clear_dirty_pages();
+        }
     }
 
     void windows_emulator::restore_snapshot()
@@ -3737,25 +3992,86 @@ namespace sogen
         buffer.read_atomic(this->vcpus_[0]->switch_thread);
 
         this->version.deserialize(buffer);
-        this->registry.deserialize_runtime_state(buffer);
+        if (!this->registry.is_runtime_state_dirty() && this->process_snapshot_registry_size_ > 0)
+        {
+            buffer.skip_bytes(this->process_snapshot_registry_size_);
+        }
+        else
+        {
+            this->registry.deserialize_runtime_state(buffer);
+        }
+
+        const bool try_in_place_memory = this->process_snapshot_dirty_tracking_ && this->memory.has_snapshot_layout();
+        const bool try_in_place_sections = try_in_place_memory && this->process.section_views.has_snapshot();
 
         this->apply_guest_completions(true);
         this->process.prepare_for_state_restore(*this);
-        this->memory.unmap_all_memory();
+        if (try_in_place_sections)
+        {
+            this->process.section_views.prepare_restore_in_place(this->memory);
+        }
+        else if (try_in_place_memory)
+        {
+            this->process.section_views.unmap_all_views(this->memory);
+        }
+        else
+        {
+            this->memory.unmap_all_memory();
+        }
         this->clear_section_first_execution_hooks();
         this->ui().reset();
         this->console().reset();
 
         this->emu().deserialize_state(buffer, false);
-        this->memory.deserialize_memory_state(buffer, false);
-        this->mod_manager.deserialize(buffer);
+        bool in_place_memory = false;
+        if (try_in_place_memory &&
+            this->memory.restore_snapshot_memory_in_place(this->process_snapshot_, this->process_snapshot_memory_spans_,
+                                                          this->process_snapshot_memory_layout_signature_))
+        {
+            buffer.skip_bytes(this->process_snapshot_memory_size_);
+            in_place_memory = true;
+        }
+        else
+        {
+            if (try_in_place_memory)
+            {
+                this->memory.unmap_all_memory();
+            }
+            this->memory.deserialize_memory_state(buffer, false);
+        }
+
+        if (in_place_memory && this->mod_manager.restore_snapshot_runtime_state())
+        {
+            buffer.skip_bytes(this->process_snapshot_modules_size_);
+        }
+        else
+        {
+            this->mod_manager.deserialize(buffer);
+            this->mod_manager.capture_snapshot_runtime_state();
+        }
+
         this->install_section_first_execution_hooks();
-        this->dispatcher.deserialize(buffer);
+        if (in_place_memory && this->process_snapshot_dispatcher_size_ > 0)
+        {
+            buffer.skip_bytes(this->process_snapshot_dispatcher_size_);
+        }
+        else
+        {
+            this->dispatcher.deserialize(buffer);
+        }
         emulator_thread* restored_thread{};
-        this->process.deserialize(buffer, restored_thread);
+        this->process.deserialize(buffer, restored_thread, in_place_memory);
         this->vcpus_[0]->set_active_thread(restored_thread);
         this->idle_secondary_vcpus();
-        this->process.section_views.deserialize(buffer);
+        if (in_place_memory && try_in_place_sections && this->process_snapshot_section_views_size_ > 0)
+        {
+            buffer.skip_bytes(this->process_snapshot_section_views_size_);
+            this->process.section_views.finish_restore_in_place(this->memory);
+        }
+        else
+        {
+            this->process.section_views.deserialize(buffer);
+        }
         this->process.restore_after_state_restore(*this);
         this->initialize_process_manager();
         this->thread_stacks_committed_in_full_ = false;
@@ -3764,6 +4080,11 @@ namespace sogen
         this->ui().set_cursor_visibility(this->process.cursor_show_count >= 0 && this->process.cursor_shape_visible);
         this->apply_cursor_capture();
         this->continue_time_at(saved_time);
+
+        if (this->process_snapshot_dirty_tracking_)
+        {
+            this->memory.clear_dirty_pages();
+        }
     }
 
 } // namespace sogen

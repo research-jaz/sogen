@@ -396,21 +396,41 @@ namespace sogen
     static_assert(offsetof(USER_WINDOW, processId) == 0x14C);
     static_assert(sizeof(USER_WINDOW) == 0x150);
 
+    struct USER_CALLPROC
+    {
+        uint8_t pad_000[0x10];
+        uint64_t window_proc;
+        uint32_t type;
+        uint32_t pad_01C;
+    };
+
+    static_assert(offsetof(USER_CALLPROC, window_proc) == 0x10);
+    static_assert(offsetof(USER_CALLPROC, type) == 0x18);
+    static_assert(sizeof(USER_CALLPROC) == 0x20);
+
     struct USER_MENU
     {
         uint64_t hMenu;
         uint64_t ptrBase;
-        uint8_t pad_10[0x10];
+        uint64_t menu_data;
+        uint64_t background_brush;
         uint64_t rgItems;
         uint32_t flags;
         uint32_t cItems;
+        uint32_t context_help_id;
+        uint32_t max_height;
     };
 
     static_assert(offsetof(USER_MENU, hMenu) == 0x0);
     static_assert(offsetof(USER_MENU, ptrBase) == 0x8);
+    static_assert(offsetof(USER_MENU, menu_data) == 0x10);
+    static_assert(offsetof(USER_MENU, background_brush) == 0x18);
     static_assert(offsetof(USER_MENU, rgItems) == 0x20);
     static_assert(offsetof(USER_MENU, flags) == 0x28);
     static_assert(offsetof(USER_MENU, cItems) == 0x2C);
+    static_assert(offsetof(USER_MENU, context_help_id) == 0x30);
+    static_assert(offsetof(USER_MENU, max_height) == 0x34);
+    static_assert(sizeof(USER_MENU) == 0x38);
 
     struct USER_ACCELERATOR_TABLE
     {

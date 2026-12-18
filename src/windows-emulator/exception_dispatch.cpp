@@ -111,8 +111,12 @@ namespace sogen
             thread.grow_stack_for_frame(new_sp, initial_sp);
             emu.write_memory(new_sp, zero_memory.data(), zero_memory.size());
 
+            static_assert(sizeof(CONTEXT64) + sizeof(CONTEXT_EX) <= context_record_size);
             const emulator_object<CONTEXT64> context_record_obj{emu, new_sp};
             context_record_obj.write(*reinterpret_cast<CONTEXT64*>(pointers.ContextRecord));
+            CONTEXT_EX context_extension{};
+            cpu_context::initialize_legacy_extension(context_extension);
+            emulator_object<CONTEXT_EX>{emu, new_sp + sizeof(CONTEXT64)}.write(context_extension);
 
             emulator_allocator allocator{emu, new_sp + context_record_size, exception_record_size};
             const auto exception_record_obj =
@@ -278,13 +282,16 @@ namespace sogen
         auto& thread = vcpu.thread();
         thread.next_branch_step.reset();
 
+        const auto fault_rip =
+            win_emu.uses_instruction_precision() && status != STATUS_SINGLE_STEP ? thread.current_ip : vcpu.cpu.read_instruction_pointer();
         win_emu.record_exception_trace({
             .status = static_cast<uint32_t>(status),
             .tid = thread.id,
             .vcpu = static_cast<uint32_t>(vcpu.cpu.index()),
-            .rip = vcpu.cpu.read_instruction_pointer(),
+            .rip = fault_rip,
             .info = parameters.size() > 1 ? static_cast<uint64_t>(parameters[1]) : 0,
         });
+        win_emu.callbacks.on_first_chance_exception(static_cast<NTSTATUS>(status), fault_rip);
 
         if (auto* arm64 = dynamic_cast<arm64_cpu*>(&vcpu.cpu))
         {
@@ -428,6 +435,7 @@ namespace sogen
 
     void dispatch_exception_record(windows_emulator& win_emu, vcpu_context& vcpu, exception_record record, CONTEXT64 ctx)
     {
+        win_emu.callbacks.on_first_chance_exception(record.ExceptionCode, record.ExceptionAddress);
         auto& cpu = vcpu.x64_cpu();
 
         // A chained record is a guest pointer here, which the dispatcher would read as a host one.
@@ -452,6 +460,7 @@ namespace sogen
 
     void dispatch_exception_record(windows_emulator& win_emu, vcpu_context& vcpu, exception_record record, const arm64_context& ctx)
     {
+        win_emu.callbacks.on_first_chance_exception(record.ExceptionCode, record.ExceptionAddress);
         auto& cpu = vcpu.arm64_cpu_ref();
 
         // A chained record is a guest pointer here, which the dispatcher would read as a host one.

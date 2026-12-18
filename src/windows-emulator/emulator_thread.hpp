@@ -432,6 +432,7 @@ namespace sogen
         NtUserDestroyWindow,
         NtUserShowWindow,
         NtUserMessageCall,
+        NtUserDispatchMessage,
         NtUserUpdateWindow,
         NtUserEnumDisplayMonitors,
         NtUserSetWindowPos,

@@ -477,7 +477,8 @@ namespace sogen
         {
             return u"Button";
         }
-        if (class_name == u"#2" || class_name == u"EDIT" || class_name == u"Edit")
+        if (class_name == u"#2" || class_name == u"EDIT" || class_name == u"Edit" || class_name == u"RichEdit20W" ||
+            class_name == u"RICHEDIT20W" || class_name == u"RICHEDIT50W")
         {
             return u"Edit";
         }
@@ -749,6 +750,11 @@ namespace sogen
         hmenu handle{};
         uint32_t item_count{};
         bool popup{};
+        uint64_t data{};
+        hbrush background_brush{};
+        uint32_t style{};
+        uint32_t context_help_id{};
+        uint32_t max_height{};
         std::vector<menu_item> items{};
         emulator_pointer item_storage{};
         emulator_pointer text_storage{};
@@ -763,43 +769,65 @@ namespace sogen
             this->guest.access([&](USER_MENU& m) {
                 m.hMenu = this->handle;
                 m.ptrBase = this->guest.value();
+                m.menu_data = this->data;
+                m.background_brush = this->background_brush;
                 m.rgItems = this->item_storage;
-                m.flags = 0;
+                m.flags = this->style;
                 m.cItems = this->item_count;
+                m.context_help_id = this->context_help_id;
+                m.max_height = this->max_height;
             });
         }
 
         void sync_guest_items(memory_manager& memory)
         {
-            this->release_backing(memory);
-            this->item_count = static_cast<uint32_t>(this->items.size());
-
-            const auto text_bytes = this->text_storage_size();
-            if (text_bytes != 0)
-            {
-                this->text_storage = memory.allocate_memory(static_cast<size_t>(page_align_up(text_bytes)), memory_permission::read);
-            }
-
-            if (!this->items.empty())
-            {
-                const auto item_bytes = sizeof(USER_MENU_ITEM) * this->items.size();
-                this->item_storage = memory.allocate_memory(static_cast<size_t>(page_align_up(item_bytes)), memory_permission::read);
-            }
-
-            auto next_text = this->text_storage;
-            for (size_t i = 0; i < this->items.size(); ++i)
-            {
-                const auto& item = this->items.at(i);
-                const auto text_ptr = !item.text.empty() ? next_text : 0;
-                const auto guest_item = make_guest_item(item, text_ptr);
-                write_guest_item_text(memory, item, text_ptr);
-
-                if (text_ptr != 0)
+            const auto resize_storage = [&](emulator_pointer& storage, const size_t bytes) {
+                const auto required = static_cast<size_t>(page_align_up(bytes));
+                if (storage != 0)
                 {
-                    next_text += (item.text.size() + 1) * sizeof(char16_t);
+                    const auto region = memory.get_region_info(storage);
+                    if (required != 0 && region.is_committed && region.allocation_base == storage && region.allocation_length >= required)
+                    {
+                        return;
+                    }
+
+                    memory.release_memory(storage, 0);
+                    storage = 0;
                 }
 
-                memory.write_memory(this->item_storage + i * sizeof(USER_MENU_ITEM), &guest_item, sizeof(guest_item));
+                if (required != 0)
+                {
+                    storage = memory.allocate_memory(required, memory_permission::read);
+                }
+            };
+
+            const auto text_bytes = this->text_storage_size();
+            resize_storage(this->text_storage, text_bytes);
+            resize_storage(this->item_storage, sizeof(USER_MENU_ITEM) * this->items.size());
+            this->item_count = static_cast<uint32_t>(this->items.size());
+
+            std::vector<USER_MENU_ITEM> guest_items(this->items.size());
+            std::vector<char16_t> guest_text(text_bytes / sizeof(char16_t));
+            size_t text_offset = 0;
+            for (size_t i = 0; i < this->items.size(); ++i)
+            {
+                const auto& item = this->items[i];
+                const auto text_ptr = item.text.empty() ? 0 : this->text_storage + text_offset * sizeof(char16_t);
+                guest_items[i] = make_guest_item(item, text_ptr);
+                if (!item.text.empty())
+                {
+                    std::ranges::copy(item.text, guest_text.begin() + static_cast<ptrdiff_t>(text_offset));
+                    text_offset += item.text.size() + 1;
+                }
+            }
+
+            if (!guest_text.empty())
+            {
+                memory.write_memory(this->text_storage, guest_text.data(), guest_text.size() * sizeof(guest_text[0]));
+            }
+            if (!guest_items.empty())
+            {
+                memory.write_memory(this->item_storage, guest_items.data(), guest_items.size() * sizeof(guest_items[0]));
             }
 
             this->guest.access([&](USER_MENU& m) {
@@ -839,6 +867,11 @@ namespace sogen
             buffer.write_vector(this->items);
             buffer.write(this->item_storage);
             buffer.write(this->text_storage);
+            buffer.write(this->data);
+            buffer.write(this->background_brush);
+            buffer.write(this->style);
+            buffer.write(this->context_help_id);
+            buffer.write(this->max_height);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -850,6 +883,11 @@ namespace sogen
             buffer.read_vector(this->items);
             buffer.read(this->item_storage);
             buffer.read(this->text_storage);
+            buffer.read(this->data);
+            buffer.read(this->background_brush);
+            buffer.read(this->style);
+            buffer.read(this->context_help_id);
+            buffer.read(this->max_height);
         }
 
       private:

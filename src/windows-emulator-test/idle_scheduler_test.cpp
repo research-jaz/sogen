@@ -178,6 +178,18 @@ namespace sogen::test
         EXPECT_FALSE(this->thread->await_time.has_value());
     }
 
+    TEST_F(IdleSchedulerTest, FastForwardReachesGuestDeadlineWithoutPollingHostTime)
+    {
+        this->create();
+        this->emu->set_fast_forward_idle_time(true);
+        const auto deadline = this->emu->clock().steady_now() + std::chrono::seconds(1);
+        this->thread->await_time = deadline;
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        EXPECT_GE(this->emu->clock().steady_now(), deadline);
+        EXPECT_FALSE(this->thread->await_time.has_value());
+        EXPECT_LE(this->ui->polls, 2u);
+    }
+
     TEST_F(IdleSchedulerTest, RelativeTimeStillAdvancesWhileHostConditionIsPending)
     {
         this->create(true);
