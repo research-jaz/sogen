@@ -54,6 +54,13 @@ namespace sogen::kvm
     {
         using detail::classify_gp_register_access;
         using detail::execution_hook_entry;
+
+        struct execution_hook_patch
+        {
+            std::byte original{};
+            bool planted = false;
+        };
+
         using detail::instruction_hook_entry;
         using detail::internal_page_table_base;
         using detail::is_page_aligned;
@@ -500,6 +507,32 @@ namespace sogen::kvm
                     {
                         this->settle_iretq_trampoline_on_stop();
                         this->clear_pending_exception_state();
+                        if (this->pending_execution_hook_rearm_ && !this->pending_execution_hook_rearm_had_tf_)
+                        {
+                            auto regs = this->get_regs();
+                            if ((regs.rflags & (uint64_t{1} << 8)) != 0)
+                            {
+                                regs.rflags &= ~(uint64_t{1} << 8);
+                                this->set_regs(regs);
+                            }
+                        }
+                        if (this->pending_writable_exec_page_replant_)
+                        {
+                            const auto page_va = *this->pending_writable_exec_page_replant_;
+                            const bool had_tf = this->pending_writable_exec_page_had_tf_;
+                            this->pending_writable_exec_page_replant_.reset();
+                            this->pending_writable_exec_page_had_tf_ = false;
+                            this->replant_execution_hooks_on_page(page_va);
+                            if (!had_tf)
+                            {
+                                auto regs = this->get_regs();
+                                if ((regs.rflags & (uint64_t{1} << 8)) != 0)
+                                {
+                                    regs.rflags &= ~(uint64_t{1} << 8);
+                                    this->set_regs(regs);
+                                }
+                            }
+                        }
                     }
                 });
 
@@ -511,7 +544,34 @@ namespace sogen::kvm
                 while (!this->stop_requested_ || mmio_completion_pending)
                 {
                     const auto step_rip = this->read_instruction_pointer();
-                    if (this->handle_pre_run_instruction())
+                    if (this->pending_execution_hook_rearm_ && *this->pending_execution_hook_rearm_ != step_rip &&
+                        step_rip != this->iretq_trampoline_)
+                    {
+                        const auto rearm_address = *this->pending_execution_hook_rearm_;
+                        const bool had_tf = this->pending_execution_hook_rearm_had_tf_;
+                        this->pending_execution_hook_rearm_.reset();
+                        this->pending_execution_hook_rearm_had_tf_ = false;
+                        if (this->execution_hook_patches_.contains(rearm_address))
+                        {
+                            this->plant_execution_hook_patch(rearm_address);
+                        }
+                        if (!had_tf)
+                        {
+                            auto regs = this->get_regs();
+                            if ((regs.rflags & (uint64_t{1} << 8)) != 0)
+                            {
+                                regs.rflags &= ~(uint64_t{1} << 8);
+                                this->set_regs(regs);
+                            }
+                        }
+                    }
+
+                    this->ensure_execution_hook_patches_planted();
+
+                    const bool is_execution_hook_patch = this->is_execution_hook_planted(step_rip);
+                    const bool is_execution_hook_rearm =
+                        this->pending_execution_hook_rearm_ && *this->pending_execution_hook_rearm_ == step_rip;
+                    if (!is_execution_hook_patch && !is_execution_hook_rearm && this->handle_pre_run_instruction())
                     {
                         this->run_memory_execution_hooks(step_rip);
                         if (single_step)
@@ -520,6 +580,13 @@ namespace sogen::kvm
                         }
 
                         continue;
+                    }
+
+                    if (!single_step && is_execution_hook_rearm)
+                    {
+                        auto regs = this->get_regs();
+                        regs.rflags |= (uint64_t{1} << 8);
+                        this->set_regs(regs);
                     }
 
                     if (!single_step && this->compat_entry_pending_)
@@ -1017,6 +1084,15 @@ namespace sogen::kvm
                 this->set_msr(MSR_STAR, snapshot.star);
                 this->set_msr(MSR_LSTAR, snapshot.lstar);
                 this->set_msr(MSR_SYSCALL_MASK, snapshot.sfmask);
+                if (this->pending_writable_exec_page_replant_)
+                {
+                    const auto page_va = *this->pending_writable_exec_page_replant_;
+                    this->pending_writable_exec_page_replant_.reset();
+                    this->pending_writable_exec_page_had_tf_ = false;
+                    this->replant_execution_hooks_on_page(page_va);
+                }
+                this->pending_execution_hook_rearm_.reset();
+                this->pending_execution_hook_rearm_had_tf_ = false;
                 this->compat_entry_pending_ = is_compat_code_selector(snapshot.sregs.cs.selector);
                 this->clear_pending_exception_state();
             }
@@ -1081,7 +1157,25 @@ namespace sogen::kvm
 
             bool try_read_memory(uint64_t address, void* data, size_t size) const override
             {
-                return detail::access_memory(this->mapped_pages_, address, data, size, false);
+                if (!detail::access_memory(this->mapped_pages_, address, data, size, false))
+                {
+                    return false;
+                }
+
+                if (!this->execution_hook_patches_.empty() && size > 0)
+                {
+                    auto* bytes = static_cast<std::byte*>(data);
+                    for (auto it = this->execution_hook_patches_.lower_bound(address);
+                         it != this->execution_hook_patches_.end() && it->first - address < size; ++it)
+                    {
+                        if (it->second.planted)
+                        {
+                            bytes[it->first - address] = it->second.original;
+                        }
+                    }
+                }
+
+                return true;
             }
 
             void write_memory(uint64_t address, const void* data, size_t size) override
@@ -1094,7 +1188,27 @@ namespace sogen::kvm
 
             bool try_write_memory(uint64_t address, const void* data, size_t size) override
             {
-                return detail::access_memory(this->mapped_pages_, address, const_cast<void*>(data), size, true);
+                if (!detail::access_memory(this->mapped_pages_, address, const_cast<void*>(data), size, true))
+                {
+                    return false;
+                }
+
+                if (!this->execution_hook_patches_.empty() && size > 0)
+                {
+                    const auto* bytes = static_cast<const std::byte*>(data);
+                    for (auto it = this->execution_hook_patches_.lower_bound(address);
+                         it != this->execution_hook_patches_.end() && it->first - address < size; ++it)
+                    {
+                        if (it->second.planted)
+                        {
+                            it->second.original = bytes[it->first - address];
+                            auto opcode = int3_opcode;
+                            (void)detail::access_memory(this->mapped_pages_, it->first, &opcode, 1, true);
+                        }
+                    }
+                }
+
+                return true;
             }
 
             // Fine-grained memory read/write/execution and basic-block hooks are registered for API
@@ -1113,6 +1227,7 @@ namespace sogen::kvm
             {
                 auto* hook = this->make_hook();
                 this->memory_execution_hooks_[hook] = execution_hook_entry{.address = address, .size = 1, .callback = std::move(callback)};
+                this->ensure_execution_hook_patch(address);
                 return hook;
             }
 
@@ -1186,7 +1301,31 @@ namespace sogen::kvm
                 this->basic_block_hooks_.erase(hook);
                 this->interrupt_hooks_.erase(hook);
                 std::erase_if(this->memory_violation_hooks_, [hook](const auto& entry) { return entry.first == hook; });
-                this->memory_execution_hooks_.erase(hook);
+                std::optional<uint64_t> removed_exec_address{};
+                if (const auto exec_it = this->memory_execution_hooks_.find(hook); exec_it != this->memory_execution_hooks_.end())
+                {
+                    if (exec_it->second.address && exec_it->second.size == 1)
+                    {
+                        removed_exec_address = *exec_it->second.address;
+                    }
+                    this->memory_execution_hooks_.erase(exec_it);
+                }
+                if (removed_exec_address)
+                {
+                    bool still_hooked = false;
+                    for (const auto& [_, entry] : this->memory_execution_hooks_)
+                    {
+                        if (entry.address == removed_exec_address && entry.size == 1)
+                        {
+                            still_hooked = true;
+                            break;
+                        }
+                    }
+                    if (!still_hooked)
+                    {
+                        this->remove_execution_hook_patch(*removed_exec_address);
+                    }
+                }
                 this->memory_read_hooks_.erase(hook);
                 this->memory_write_hooks_.erase(hook);
             }
@@ -1385,6 +1524,8 @@ namespace sogen::kvm
                     throw std::runtime_error("KVM memory unmappings must be page aligned");
                 }
 
+                this->unplant_execution_hook_range(address, size);
+
                 for (size_t offset = 0; offset < size; offset += page_size)
                 {
                     const auto entry = this->mapped_pages_.find(address + offset);
@@ -1455,14 +1596,22 @@ namespace sogen::kvm
                         memslot_change = true;
                     }
 
+                    const auto page_va = address + offset;
+                    const bool want_write = (permissions & memory_permission::write) != memory_permission::none;
+                    const bool want_exec = (permissions & memory_permission::exec) != memory_permission::none;
+                    if (want_write && !want_exec)
+                    {
+                        this->unplant_execution_hook_range(page_va, page_size);
+                    }
+
                     page.permissions = permissions;
 
                     if (page.physical_page)
                     {
-                        if (auto* const pte = detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, address + offset);
+                        if (auto* const pte = detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, page_va);
                             pte != nullptr)
                         {
-                            const bool want_nx = (permissions & memory_permission::exec) == memory_permission::none;
+                            const bool want_nx = !want_exec;
                             const bool is_nx = (*pte & detail::page_table_entry_no_execute) != 0;
                             if (want_nx != is_nx)
                             {
@@ -1477,6 +1626,12 @@ namespace sogen::kvm
                                 this->tlb_flush_needed_ = true;
                             }
                         }
+                    }
+
+                    this->sync_execution_hook_page_write_protection(page_va);
+                    if (want_exec)
+                    {
+                        this->replant_execution_hooks_on_page(page_va);
                     }
                 }
 
@@ -2297,6 +2452,57 @@ namespace sogen::kvm
                 detail::exception_frame frame{};
                 this->read_memory(frame_address, &frame, sizeof(frame));
 
+                if (vector == 1 && this->pending_writable_exec_page_replant_)
+                {
+                    if (this->handle_writable_exec_page_replant_debug(frame, frame_address, regs))
+                    {
+                        return true;
+                    }
+                }
+
+                if (vector == 14 && (error_code & 0x3) == 0x3 && !this->execution_hook_patches_.empty())
+                {
+                    const auto fault_address = this->reg<uint64_t>(x86_register::cr2);
+                    const auto page_va = detail::align_down_to_page(fault_address);
+                    if (const auto page_it = this->mapped_pages_.find(page_va);
+                        page_it != this->mapped_pages_.end() && page_it->second &&
+                        (page_it->second->permissions & memory_permission::write) != memory_permission::none &&
+                        this->has_planted_execution_hook_on_page(page_va))
+                    {
+                        this->unplant_execution_hook_range(page_va, page_size);
+                        this->pending_writable_exec_page_replant_ = page_va;
+                        this->pending_writable_exec_page_had_tf_ = (frame.rflags & (uint64_t{1} << 8)) != 0;
+                        frame.rflags |= (uint64_t{1} << 8);
+                        return this->resume_from_exception_frame(frame, frame_address, regs);
+                    }
+                }
+
+                if (vector == 1 && this->pending_execution_hook_rearm_)
+                {
+                    if (this->handle_execution_hook_rearm_debug(frame, frame_address, regs))
+                    {
+                        return true;
+                    }
+                }
+
+                if (vector == breakpoint_interrupt && frame.rip > 0)
+                {
+                    const auto bp_address = frame.rip - 1;
+                    if (const auto patch_it = this->execution_hook_patches_.find(bp_address);
+                        patch_it != this->execution_hook_patches_.end() && patch_it->second.planted)
+                    {
+                        return this->handle_execution_hook_breakpoint(bp_address, frame, frame_address, regs);
+                    }
+                }
+
+                const bool had_pending_rearm = this->pending_execution_hook_rearm_.has_value();
+                const auto pending_rearm_addr = this->pending_execution_hook_rearm_.value_or(0);
+                const bool pending_rearm_had_tf = this->pending_execution_hook_rearm_had_tf_;
+                if (had_pending_rearm && !pending_rearm_had_tf)
+                {
+                    frame.rflags &= ~(uint64_t{1} << 8);
+                }
+
                 this->set_regs(regs);
                 this->set_sregs(this->get_sregs());
                 // Compatibility selectors are exposed only through the cache while callbacks run.
@@ -2307,6 +2513,34 @@ namespace sogen::kvm
                 {
                     this->write_memory(frame_address, &*result.return_frame, sizeof(*result.return_frame));
                     this->compat_entry_pending_ = false;
+                }
+
+                if (had_pending_rearm && this->pending_execution_hook_rearm_ == pending_rearm_addr)
+                {
+                    const auto resume_rip = result.return_frame ? result.return_frame->rip : this->regs_cache_.rip;
+                    if (resume_rip != pending_rearm_addr)
+                    {
+                        this->pending_execution_hook_rearm_.reset();
+                        this->pending_execution_hook_rearm_had_tf_ = false;
+                        if (this->execution_hook_patches_.contains(pending_rearm_addr))
+                        {
+                            this->plant_execution_hook_patch(pending_rearm_addr);
+                        }
+                    }
+                    else if (!this->stop_requested_)
+                    {
+                        if (result.return_frame)
+                        {
+                            auto updated_frame = *result.return_frame;
+                            updated_frame.rflags |= (uint64_t{1} << 8);
+                            this->write_memory(frame_address, &updated_frame, sizeof(updated_frame));
+                        }
+                        else
+                        {
+                            this->regs_cache_.rflags |= (uint64_t{1} << 8);
+                            this->regs_cache_dirty_ = true;
+                        }
+                    }
                 }
                 return result.handled;
             }
@@ -2729,6 +2963,396 @@ namespace sogen::kvm
                 this->compat_entry_pending_ = is_compat_code_selector(sregs.cs.selector);
             }
 
+            bool is_execution_hook_planted(const uint64_t address) const
+            {
+                const auto it = this->execution_hook_patches_.find(address);
+                return it != this->execution_hook_patches_.end() && it->second.planted;
+            }
+
+            bool has_planted_execution_hook_on_page(const uint64_t page_va) const
+            {
+                for (auto it = this->execution_hook_patches_.lower_bound(page_va);
+                     it != this->execution_hook_patches_.end() && it->first - page_va < page_size; ++it)
+                {
+                    if (it->second.planted)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            void sync_execution_hook_page_write_protection(const uint64_t page_va)
+            {
+                const auto page_it = this->mapped_pages_.find(page_va);
+                if (page_it == this->mapped_pages_.end() || !page_it->second || !page_it->second->physical_page)
+                {
+                    return;
+                }
+
+                auto* const pte = detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, page_va);
+                if (pte == nullptr)
+                {
+                    return;
+                }
+
+                // Trap native guest writes to logically writable pages that carry planted INT3 patches so
+                // self-modifying / JIT writes never leave stale saved original bytes behind.
+                const bool page_writable = (page_it->second->permissions & memory_permission::write) != memory_permission::none;
+                const bool want_pte_writable = !(page_writable && this->has_planted_execution_hook_on_page(page_va));
+                const bool is_pte_writable = (*pte & detail::page_table_entry_writable) != 0;
+                if (want_pte_writable != is_pte_writable)
+                {
+                    if (want_pte_writable)
+                    {
+                        *pte |= detail::page_table_entry_writable;
+                    }
+                    else
+                    {
+                        *pte &= ~detail::page_table_entry_writable;
+                    }
+                    this->tlb_flush_needed_ = true;
+                }
+            }
+
+            void ensure_execution_hook_patch(const uint64_t address)
+            {
+                this->execution_hook_patches_.try_emplace(address);
+                if (!this->pending_execution_hook_rearm_ || *this->pending_execution_hook_rearm_ != address)
+                {
+                    this->plant_execution_hook_patch(address);
+                }
+            }
+
+            void plant_execution_hook_patch(const uint64_t address)
+            {
+                const auto it = this->execution_hook_patches_.find(address);
+                if (it == this->execution_hook_patches_.end() || it->second.planted)
+                {
+                    return;
+                }
+
+                const auto page_va = detail::align_down_to_page(address);
+                if (this->pending_writable_exec_page_replant_ && *this->pending_writable_exec_page_replant_ == page_va)
+                {
+                    return;
+                }
+
+                const auto page = this->mapped_pages_.find(page_va);
+                if (page == this->mapped_pages_.end() || !page->second || page->second->host_page == nullptr)
+                {
+                    return;
+                }
+
+                // Defer planting while a page is writable and non-executable (e.g. during RW JIT updates).
+                const bool page_writable = (page->second->permissions & memory_permission::write) != memory_permission::none;
+                const bool page_executable = (page->second->permissions & memory_permission::exec) != memory_permission::none;
+                if (page_writable && !page_executable)
+                {
+                    return;
+                }
+
+                std::byte original{};
+                if (!detail::access_memory(this->mapped_pages_, address, &original, 1, false))
+                {
+                    return;
+                }
+
+                auto opcode = int3_opcode;
+                if (!detail::access_memory(this->mapped_pages_, address, &opcode, 1, true))
+                {
+                    return;
+                }
+
+                it->second.original = original;
+                it->second.planted = true;
+                this->sync_execution_hook_page_write_protection(page_va);
+            }
+
+            void ensure_execution_hook_patches_planted()
+            {
+                for (const auto& [address, patch] : this->execution_hook_patches_)
+                {
+                    if (patch.planted)
+                    {
+                        continue;
+                    }
+                    if (this->pending_execution_hook_rearm_ && *this->pending_execution_hook_rearm_ == address)
+                    {
+                        continue;
+                    }
+                    this->plant_execution_hook_patch(address);
+                }
+            }
+
+            void replant_execution_hooks_on_page(const uint64_t page_va)
+            {
+                for (auto it = this->execution_hook_patches_.lower_bound(page_va);
+                     it != this->execution_hook_patches_.end() && it->first - page_va < page_size; ++it)
+                {
+                    if (it->second.planted)
+                    {
+                        continue;
+                    }
+                    if (this->pending_execution_hook_rearm_ && *this->pending_execution_hook_rearm_ == it->first)
+                    {
+                        continue;
+                    }
+                    this->plant_execution_hook_patch(it->first);
+                }
+                this->sync_execution_hook_page_write_protection(page_va);
+            }
+
+            void remove_execution_hook_patch(const uint64_t address)
+            {
+                if (this->pending_execution_hook_rearm_ && *this->pending_execution_hook_rearm_ == address)
+                {
+                    this->pending_execution_hook_rearm_.reset();
+                    this->pending_execution_hook_rearm_had_tf_ = false;
+                }
+
+                const auto it = this->execution_hook_patches_.find(address);
+                if (it == this->execution_hook_patches_.end())
+                {
+                    return;
+                }
+
+                const auto original = it->second.original;
+                const bool was_planted = it->second.planted;
+                this->execution_hook_patches_.erase(it);
+
+                if (was_planted)
+                {
+                    auto restored = original;
+                    (void)detail::access_memory(this->mapped_pages_, address, &restored, 1, true);
+                    this->sync_execution_hook_page_write_protection(detail::align_down_to_page(address));
+                }
+            }
+
+            void unplant_execution_hook_range(const uint64_t address, const size_t size)
+            {
+                std::set<uint64_t> affected_pages{};
+                for (auto it = this->execution_hook_patches_.lower_bound(address);
+                     it != this->execution_hook_patches_.end() && it->first - address < size; ++it)
+                {
+                    if (it->second.planted)
+                    {
+                        auto restored = it->second.original;
+                        (void)detail::access_memory(this->mapped_pages_, it->first, &restored, 1, true);
+                        it->second.planted = false;
+                        affected_pages.insert(detail::align_down_to_page(it->first));
+                    }
+                }
+                for (const auto page_va : affected_pages)
+                {
+                    this->sync_execution_hook_page_write_protection(page_va);
+                }
+                if (this->pending_execution_hook_rearm_ && *this->pending_execution_hook_rearm_ >= address &&
+                    *this->pending_execution_hook_rearm_ - address < size)
+                {
+                    this->pending_execution_hook_rearm_.reset();
+                    this->pending_execution_hook_rearm_had_tf_ = false;
+                }
+                if (this->pending_writable_exec_page_replant_ && *this->pending_writable_exec_page_replant_ >= address &&
+                    *this->pending_writable_exec_page_replant_ - address < size)
+                {
+                    this->pending_writable_exec_page_replant_.reset();
+                    this->pending_writable_exec_page_had_tf_ = false;
+                }
+            }
+
+            bool handle_execution_hook_breakpoint(const uint64_t bp_address, const detail::exception_frame& frame,
+                                                  const uint64_t frame_address, const kvm_regs& trap_regs)
+            {
+                auto& patch = this->execution_hook_patches_.at(bp_address);
+                auto original = patch.original;
+                (void)detail::access_memory(this->mapped_pages_, bp_address, &original, 1, true);
+                patch.planted = false;
+
+                const auto entry_sregs = this->get_sregs();
+                const auto entry_cs = entry_sregs.cs;
+                const auto entry_ss = entry_sregs.ss;
+                const auto frame_cs = static_cast<uint16_t>(frame.cs);
+                const bool entry_compat = is_compat_code_selector(frame_cs);
+
+                auto user_regs = trap_regs;
+                user_regs.rip = bp_address;
+                user_regs.rsp = frame.rsp;
+                user_regs.rflags = frame.rflags;
+
+                auto user_sregs = entry_sregs;
+                user_sregs.cs = frame_cs == kernel_code_selector ? make_kernel_code_segment()
+                                                                 : detail::make_segment(frame_cs, true, (frame_cs & 3u) == 3u);
+                user_sregs.ss = detail::make_segment(static_cast<uint16_t>(frame.ss), false, (frame.ss & 3u) == 3u);
+                if (user_sregs.ds.selector & ~3u)
+                {
+                    user_sregs.ds = detail::make_segment(user_sregs.ds.selector, false, (user_sregs.ds.selector & 3u) == 3u);
+                }
+                if (user_sregs.es.selector & ~3u)
+                {
+                    user_sregs.es = detail::make_segment(user_sregs.es.selector, false, (user_sregs.es.selector & 3u) == 3u);
+                }
+                this->set_regs(user_regs);
+                this->set_sregs(user_sregs);
+
+                this->run_memory_execution_hooks(bp_address);
+
+                const auto after_regs = this->get_regs();
+                const auto after_sregs = this->get_sregs();
+                const bool still_hooked = this->execution_hook_patches_.contains(bp_address);
+                const bool rip_unchanged = after_regs.rip == bp_address;
+                const bool target_compat = entry_compat || is_compat_code_selector(after_sregs.cs.selector);
+
+                if (still_hooked)
+                {
+                    if (rip_unchanged)
+                    {
+                        this->pending_execution_hook_rearm_ = bp_address;
+                        this->pending_execution_hook_rearm_had_tf_ = (after_regs.rflags & (uint64_t{1} << 8)) != 0;
+                        this->sync_execution_hook_page_write_protection(detail::align_down_to_page(bp_address));
+                    }
+                    else
+                    {
+                        this->plant_execution_hook_patch(bp_address);
+                    }
+                }
+                else
+                {
+                    this->sync_execution_hook_page_write_protection(detail::align_down_to_page(bp_address));
+                }
+
+                if (this->stop_requested_)
+                {
+                    this->compat_entry_pending_ = target_compat;
+                    return true;
+                }
+
+                auto resume_regs = after_regs;
+                if (this->pending_execution_hook_rearm_ && *this->pending_execution_hook_rearm_ == bp_address)
+                {
+                    resume_regs.rflags |= (uint64_t{1} << 8);
+                }
+
+                if (target_compat)
+                {
+                    const detail::exception_frame return_frame{
+                        .rip = resume_regs.rip,
+                        .cs = after_sregs.cs.selector,
+                        .rflags = resume_regs.rflags,
+                        .rsp = resume_regs.rsp,
+                        .ss = after_sregs.ss.selector,
+                    };
+                    this->write_memory(frame_address, &return_frame, sizeof(return_frame));
+                    auto kernel_sregs = after_sregs;
+                    kernel_sregs.cs = entry_cs;
+                    kernel_sregs.ss = entry_ss;
+                    resume_regs.rsp = frame_address;
+                    resume_regs.rip = this->iretq_trampoline_;
+                    resume_regs.rflags &= ~(uint64_t{1} << 8);
+                    this->set_regs(resume_regs);
+                    this->set_sregs(kernel_sregs);
+                    this->compat_entry_pending_ = false;
+                }
+                else
+                {
+                    this->set_regs(resume_regs);
+                }
+
+                return true;
+            }
+
+            bool handle_execution_hook_rearm_debug(detail::exception_frame& frame, const uint64_t frame_address, kvm_regs& trap_regs)
+            {
+                const auto rearm_address = *this->pending_execution_hook_rearm_;
+                const bool had_tf = this->pending_execution_hook_rearm_had_tf_;
+                this->pending_execution_hook_rearm_.reset();
+                this->pending_execution_hook_rearm_had_tf_ = false;
+
+                if (this->execution_hook_patches_.contains(rearm_address))
+                {
+                    this->plant_execution_hook_patch(rearm_address);
+                }
+
+                if (had_tf)
+                {
+                    return false;
+                }
+
+                frame.rflags &= ~(uint64_t{1} << 8);
+                return this->resume_from_exception_frame(frame, frame_address, trap_regs);
+            }
+
+            bool handle_writable_exec_page_replant_debug(detail::exception_frame& frame, const uint64_t frame_address, kvm_regs& trap_regs)
+            {
+                const auto page_va = *this->pending_writable_exec_page_replant_;
+                const bool had_tf = this->pending_writable_exec_page_had_tf_;
+                this->pending_writable_exec_page_replant_.reset();
+                this->pending_writable_exec_page_had_tf_ = false;
+
+                this->replant_execution_hooks_on_page(page_va);
+
+                if (had_tf)
+                {
+                    return false;
+                }
+
+                frame.rflags &= ~(uint64_t{1} << 8);
+                return this->resume_from_exception_frame(frame, frame_address, trap_regs);
+            }
+
+            bool resume_from_exception_frame(const detail::exception_frame& frame, const uint64_t frame_address, kvm_regs& trap_regs)
+            {
+                const auto frame_cs = static_cast<uint16_t>(frame.cs);
+                const bool compat_mode = is_compat_code_selector(frame_cs);
+                auto sregs = this->get_sregs();
+
+                if (this->stop_requested_)
+                {
+                    trap_regs.rip = frame.rip;
+                    trap_regs.rsp = frame.rsp;
+                    trap_regs.rflags = frame.rflags;
+                    sregs.cs = frame_cs == kernel_code_selector ? make_kernel_code_segment()
+                                                                : detail::make_segment(frame_cs, true, (frame_cs & 3u) == 3u);
+                    sregs.ss = detail::make_segment(static_cast<uint16_t>(frame.ss), false, (frame.ss & 3u) == 3u);
+                    this->set_regs(trap_regs);
+                    this->set_sregs(sregs);
+                    this->compat_entry_pending_ = compat_mode;
+                    return true;
+                }
+
+                if (compat_mode)
+                {
+                    this->write_memory(frame_address, &frame, sizeof(frame));
+                    trap_regs.rsp = frame_address;
+                    trap_regs.rip = this->iretq_trampoline_;
+                    trap_regs.rflags &= ~(uint64_t{1} << 8);
+                    this->set_regs(trap_regs);
+                    this->set_sregs(sregs);
+                    this->compat_entry_pending_ = false;
+                }
+                else
+                {
+                    trap_regs.rip = frame.rip;
+                    trap_regs.rsp = frame.rsp;
+                    trap_regs.rflags = frame.rflags;
+                    sregs.cs = frame_cs == kernel_code_selector ? make_kernel_code_segment()
+                                                                : detail::make_segment(frame_cs, true, (frame_cs & 3u) == 3u);
+                    sregs.ss = detail::make_segment(static_cast<uint16_t>(frame.ss), false, (frame.ss & 3u) == 3u);
+                    if (sregs.ds.selector & ~3u)
+                    {
+                        sregs.ds = detail::make_segment(sregs.ds.selector, false, (sregs.ds.selector & 3u) == 3u);
+                    }
+                    if (sregs.es.selector & ~3u)
+                    {
+                        sregs.es = detail::make_segment(sregs.es.selector, false, (sregs.es.selector & 3u) == 3u);
+                    }
+                    this->set_regs(trap_regs);
+                    this->set_sregs(sregs);
+                }
+
+                return true;
+            }
+
             kvm_fpu get_fpu() const
             {
                 kvm_fpu fpu{};
@@ -2959,6 +3583,11 @@ namespace sogen::kvm
             std::unordered_map<emulator_hook*, interrupt_hook_callback> interrupt_hooks_{};
             std::vector<std::pair<emulator_hook*, memory_violation_hook_callback>> memory_violation_hooks_{};
             std::unordered_map<emulator_hook*, execution_hook_entry> memory_execution_hooks_{};
+            std::map<uint64_t, execution_hook_patch> execution_hook_patches_{};
+            std::optional<uint64_t> pending_execution_hook_rearm_{};
+            bool pending_execution_hook_rearm_had_tf_ = false;
+            std::optional<uint64_t> pending_writable_exec_page_replant_{};
+            bool pending_writable_exec_page_had_tf_ = false;
             std::unordered_map<emulator_hook*, memory_access_hook_entry> memory_read_hooks_{};
             std::unordered_map<emulator_hook*, memory_access_hook_entry> memory_write_hooks_{};
             std::map<uint64_t, mmio_region> mmio_regions_{};

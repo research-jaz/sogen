@@ -1699,4 +1699,354 @@ namespace sogen::test
 
         stop_kicker.store(true, std::memory_order_relaxed);
     }
+
+    TEST_F(X8664BackendTest, SingleAddressExecutionHookFiresAndRearmsIn64BitAndCompatMode)
+    {
+        const uint64_t gdt_address = data_address;
+        std::array<uint64_t, 16> gdt{};
+        gdt[1] = 0x00AF9B000000FFFFull;
+        gdt[2] = 0x00CF93000000FFFFull;
+        gdt[4] = 0x00CFFB000000FFFFull;
+        gdt[5] = 0x00CFF3000000FFFFull;
+        gdt[6] = 0x00AFFB000000FFFFull;
+        machine->write_memory(gdt_address, gdt.data(), sizeof(gdt));
+        machine->load_gdt(gdt_address, sizeof(gdt) - 1);
+
+        // 64-bit loop:
+        // 0x00: inc eax (FF C0)
+        // 0x02: cmp eax, 3 (83 F8 03)
+        // 0x05: jb 0x00 (72 F9)
+        // 0x07: syscall (0F 05)
+        const std::array<uint8_t, 9> prog64{0xFF, 0xC0, 0x83, 0xF8, 0x03, 0x72, 0xF9, 0x0F, 0x05};
+        load_code(prog64);
+        machine->reg<uint64_t>(x86_register::rax, 0);
+
+        size_t hits64 = 0;
+        auto* const hook64 = machine->hook_memory_execution(code_address, [&](cpu_interface&, const uint64_t addr) {
+            EXPECT_EQ(addr, code_address);
+            ++hits64;
+        });
+
+        // Host reads must still observe the original opcode byte (not synthetic 0xCC).
+        uint8_t read_back = 0;
+        machine->read_memory(code_address, &read_back, sizeof(read_back));
+        EXPECT_EQ(read_back, 0xFFu);
+
+        stop_on_syscall();
+        ASSERT_TRUE(run_to_syscall());
+        EXPECT_EQ(hits64, 3u);
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 3u);
+        machine->delete_hook(hook64);
+
+        // 32-bit compat loop (KVM compat-mode entry trampoline):
+        if (machine->get_name() == "Linux KVM")
+        {
+            // 0x00: inc eax (40)
+            // 0x01: cmp eax, 3 (83 F8 03)
+            // 0x04: jb 0x00 (72 FA)
+            const uint64_t code32 = 0x200000;
+            const uint64_t stack32 = 0x210000;
+            ASSERT_TRUE(memory.allocate_memory(code32, 0x1000, memory_permission::read_exec));
+            ASSERT_TRUE(memory.allocate_memory(stack32, 0x1000, memory_permission::read_write));
+            const std::array<uint8_t, 6> prog32{0x40, 0x83, 0xF8, 0x03, 0x72, 0xFA};
+            machine->write_memory(code32, prog32.data(), prog32.size());
+
+            size_t hits32 = 0;
+            auto* const hook32 = machine->hook_memory_execution(code32, [&](cpu_interface&, const uint64_t addr) {
+                EXPECT_EQ(addr, code32);
+                ++hits32;
+                if (hits32 == 3)
+                {
+                    machine->stop();
+                }
+            });
+
+            machine->reg<uint16_t>(x86_register::cs, 0x23);
+            machine->reg<uint16_t>(x86_register::ss, 0x2B);
+            machine->reg<uint16_t>(x86_register::ds, 0x2B);
+            machine->reg<uint16_t>(x86_register::es, 0x2B);
+            machine->reg<uint64_t>(x86_register::rax, 0);
+            machine->reg<uint64_t>(x86_register::rip, code32);
+            machine->reg<uint64_t>(x86_register::rsp, stack32 + 0x800);
+            machine->start();
+
+            EXPECT_EQ(hits32, 3u);
+            EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 2u);
+            machine->delete_hook(hook32);
+        }
+    }
+
+    TEST_F(X8664BackendTest, SingleAddressExecutionHookPreservesGuestWritesOnReprotectedAndRwxPages)
+    {
+        const uint64_t gdt_address = data_address;
+        std::array<uint64_t, 16> gdt{};
+        gdt[1] = 0x00AF9B000000FFFFull;
+        gdt[2] = 0x00CF93000000FFFFull;
+        gdt[4] = 0x00CFFB000000FFFFull;
+        gdt[5] = 0x00CFF3000000FFFFull;
+        gdt[6] = 0x00AFFB000000FFFFull;
+        machine->write_memory(gdt_address, gdt.data(), sizeof(gdt));
+        machine->load_gdt(gdt_address, sizeof(gdt) - 1);
+
+        const uint64_t jit_page = base_address + 0x120000;
+        const uint64_t driver_page = base_address + 0x124000;
+        ASSERT_TRUE(memory.allocate_memory(jit_page, 0x1000, memory_permission::read_exec));
+        ASSERT_TRUE(memory.allocate_memory(driver_page, 0x1000, memory_permission::read_exec));
+
+        // Initial JIT target at jit_page: mov eax, 1 (B8 01 00 00 00); ret (C3).
+        const std::array<uint8_t, 6> initial_jit{0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
+        machine->write_memory(jit_page, initial_jit.data(), initial_jit.size());
+
+        // Driver code:
+        // 0x00: mov byte ptr [r8], 0x90   (41 C6 00 90) -- overwrite first byte at jit_page with NOP
+        // 0x04: mov byte ptr [r8+1], 0xB8 (41 C6 40 01 B8)
+        // 0x09: mov dword ptr [r8+2], 42  (41 C7 40 02 2A 00 00 00)
+        // 0x11: mov byte ptr [r8+6], 0xC3 (41 C6 40 06 C3)
+        // 0x16: syscall                   (0F 05)
+        const std::array<uint8_t, 24> writer_code{
+            0x41, 0xC6, 0x00, 0x90,                // mov byte ptr [r8], 0x90 (nop)
+            0x41, 0xC6, 0x40, 0x01, 0xB8,          // mov byte ptr [r8+1], 0xB8
+            0x41, 0xC7, 0x40, 0x02, 42,   0, 0, 0, // mov dword ptr [r8+2], 42
+            0x41, 0xC6, 0x40, 0x06, 0xC3,          // mov byte ptr [r8+6], 0xC3 (ret)
+            0x0F, 0x05,                            // syscall
+        };
+        machine->write_memory(driver_page, writer_code.data(), writer_code.size());
+
+        // Caller stub at driver_page + 0x40: call r8; syscall
+        const std::array<uint8_t, 5> caller_code{0x41, 0xFF, 0xD0, 0x0F, 0x05};
+        machine->write_memory(driver_page + 0x40, caller_code.data(), caller_code.size());
+
+        stop_on_syscall();
+
+        // Case 1: RX -> RW -> guest writes new code over hooked address -> RX -> execute -> delete_hook.
+        size_t hook_hits = 0;
+        auto* hook1 = machine->hook_memory_execution(jit_page, [&](cpu_interface&, uint64_t) { ++hook_hits; });
+
+        ASSERT_TRUE(memory.protect_memory(jit_page, 0x1000, memory_permission::read_write));
+        machine->reg<uint64_t>(x86_register::r8, jit_page);
+        machine->reg<uint64_t>(x86_register::rip, driver_page);
+        ASSERT_TRUE(run_to_syscall());
+
+        ASSERT_TRUE(memory.protect_memory(jit_page, 0x1000, memory_permission::read_exec));
+        machine->reg<uint64_t>(x86_register::rax, 0);
+        machine->reg<uint64_t>(x86_register::r8, jit_page);
+        machine->reg<uint64_t>(x86_register::rip, driver_page + 0x40);
+        ASSERT_TRUE(run_to_syscall());
+        EXPECT_EQ(hook_hits, 1u);
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 42u);
+
+        // Removing the hook must preserve the guest's newly written 0x90 byte, not restore stale 0xB8.
+        machine->delete_hook(hook1);
+        uint8_t byte_after_unhook = 0;
+        machine->read_memory(jit_page, &byte_after_unhook, sizeof(byte_after_unhook));
+        EXPECT_EQ(byte_after_unhook, 0x90u);
+
+        // Case 2: RX -> RWX -> guest directly overwrites hooked address -> execute -> delete_hook.
+        hook_hits = 0;
+        auto* hook2 = machine->hook_memory_execution(jit_page, [&](cpu_interface&, uint64_t) { ++hook_hits; });
+        ASSERT_TRUE(memory.protect_memory(jit_page, 0x1000, memory_permission::all));
+
+        // Overwrite jit_page directly with: mov eax, 99 (B8 63 00 00 00); ret (C3).
+        const std::array<uint8_t, 16> rwx_writer{
+            0x41, 0xC6, 0x00, 0xB8,              // mov byte ptr [r8], 0xB8
+            0x41, 0xC7, 0x40, 0x01, 99, 0, 0, 0, // mov dword ptr [r8+1], 99
+            0x41, 0xC6, 0x40, 0x05,              // (continued below)
+        };
+        std::array<uint8_t, 19> rwx_writer_full{};
+        std::memcpy(rwx_writer_full.data(), rwx_writer.data(), rwx_writer.size());
+        rwx_writer_full[16] = 0xC3;
+        rwx_writer_full[17] = 0x0F;
+        rwx_writer_full[18] = 0x05;
+        machine->write_memory(driver_page + 0x80, rwx_writer_full.data(), rwx_writer_full.size());
+
+        machine->reg<uint64_t>(x86_register::r8, jit_page);
+        machine->reg<uint64_t>(x86_register::rip, driver_page + 0x80);
+        ASSERT_TRUE(run_to_syscall());
+
+        machine->reg<uint64_t>(x86_register::rax, 0);
+        machine->reg<uint64_t>(x86_register::r8, jit_page);
+        machine->reg<uint64_t>(x86_register::rip, driver_page + 0x40);
+        ASSERT_TRUE(run_to_syscall());
+        EXPECT_EQ(hook_hits, 1u);
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 99u);
+
+        machine->delete_hook(hook2);
+        machine->read_memory(jit_page, &byte_after_unhook, sizeof(byte_after_unhook));
+        EXPECT_EQ(byte_after_unhook, 0xB8u);
+
+        // Execute once more without any hook to confirm the unpatched guest bytes run intact.
+        machine->reg<uint64_t>(x86_register::rax, 0);
+        machine->reg<uint64_t>(x86_register::r8, jit_page);
+        machine->reg<uint64_t>(x86_register::rip, driver_page + 0x40);
+        ASSERT_TRUE(run_to_syscall());
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 99u);
+    }
+
+    TEST_F(X8664BackendTest, PreemptionDuringFaultAndExecutionHookDoesNotLeakTrapFlag)
+    {
+        if (!machine->is_stop_thread_safe())
+        {
+            GTEST_SKIP() << "Backend does not support thread-safe stop";
+        }
+
+        const uint64_t gdt_address = data_address;
+        std::array<uint64_t, 16> gdt{};
+        gdt[1] = 0x00AF9B000000FFFFull;
+        gdt[2] = 0x00CF93000000FFFFull;
+        gdt[4] = 0x00CFFB000000FFFFull;
+        gdt[5] = 0x00CFF3000000FFFFull;
+        gdt[6] = 0x00AFFB000000FFFFull;
+        machine->write_memory(gdt_address, gdt.data(), sizeof(gdt));
+        machine->load_gdt(gdt_address, sizeof(gdt) - 1);
+
+        const uint64_t code_a = base_address + 0x130000;
+        const uint64_t code_b = base_address + 0x134000;
+        const uint64_t stack_a = base_address + 0x138000;
+        const uint64_t stack_b = base_address + 0x13C000;
+        ASSERT_TRUE(memory.allocate_memory(code_a, 0x1000, memory_permission::read_exec));
+        ASSERT_TRUE(memory.allocate_memory(code_b, 0x1000, memory_permission::read_exec));
+        ASSERT_TRUE(memory.allocate_memory(stack_a, 0x1000, memory_permission::read_write));
+        ASSERT_TRUE(memory.allocate_memory(stack_b, 0x1000, memory_permission::read_write));
+
+        // Thread A: 0x00: xor ecx, ecx; mov eax, [rcx] (#PF); 0x04: nop (exec hook); 0x05: jmp 0x00.
+        const std::array<uint8_t, 7> prog_a{0x31, 0xC9, 0x8B, 0x01, 0x90, 0xEB, 0xF9};
+        machine->write_memory(code_a, prog_a.data(), prog_a.size());
+
+        // Thread B: nop; syscall.
+        const std::array<uint8_t, 3> prog_b{0x90, 0x0F, 0x05};
+        machine->write_memory(code_b, prog_b.data(), prog_b.size());
+
+        int unexpected_interrupt = -1;
+        auto* const int_hook = machine->hook_interrupt([&](cpu_interface&, const int interrupt) {
+            unexpected_interrupt = interrupt;
+            machine->stop();
+        });
+
+        bool stop_in_fault = false;
+        bool stop_in_exec = false;
+        size_t pf_count = 0;
+        auto* const fault_hook =
+            machine->hook_memory_violation([&](cpu_interface&, uint64_t, size_t, memory_operation, memory_violation_type) {
+                ++pf_count;
+                machine->reg(x86_register::rip, code_a + 0x04);
+                if (stop_in_fault)
+                {
+                    machine->stop();
+                }
+                return memory_violation_continuation::resume;
+            });
+
+        std::atomic_uint64_t armed_epoch{0};
+        std::atomic_uint64_t signaled_epoch{0};
+        size_t exec_hook_hits = 0;
+        auto* const exec_hook = machine->hook_memory_execution(code_a + 0x04, [&](cpu_interface&, uint64_t) {
+            ++exec_hook_hits;
+            if (stop_in_exec)
+            {
+                machine->stop();
+            }
+            else if (const auto target = armed_epoch.load(std::memory_order_acquire);
+                     target != 0 && signaled_epoch.load(std::memory_order_relaxed) < target)
+            {
+                signaled_epoch.store(target, std::memory_order_release);
+                signaled_epoch.notify_one();
+            }
+        });
+
+        bool hit_syscall = false;
+        auto* const sys_hook = machine->hook_instruction(x86_hookable_instructions::syscall, [&](cpu_interface&, uint64_t) {
+            hit_syscall = true;
+            machine->stop();
+            return instruction_hook_continuation::skip_instruction;
+        });
+
+        machine->reg(x86_register::rip, code_b);
+        machine->reg(x86_register::rsp, stack_b + 0x800);
+        const auto saved_thread_b = machine->save_registers();
+
+        machine->reg(x86_register::rip, code_a);
+        machine->reg(x86_register::rsp, stack_a + 0x800);
+        auto saved_thread_a = machine->save_registers();
+
+        const auto verify_thread_b = [&](const bool use_restore_registers) {
+            hit_syscall = false;
+            if (use_restore_registers)
+            {
+                machine->restore_registers(saved_thread_b);
+            }
+            else
+            {
+                machine->reg(x86_register::rip, code_b);
+                machine->reg(x86_register::rsp, stack_b + 0x800);
+            }
+            machine->start();
+            ASSERT_EQ(unexpected_interrupt, -1);
+            ASSERT_TRUE(hit_syscall);
+        };
+
+        // 1. Deterministic stop inside #PF violation handler.
+        stop_in_fault = true;
+        machine->restore_registers(saved_thread_a);
+        machine->start();
+        EXPECT_EQ(pf_count, 1u);
+        EXPECT_EQ(unexpected_interrupt, -1);
+        EXPECT_EQ(machine->reg<uint64_t>(x86_register::rflags) & (uint64_t{1} << 8), 0u);
+        saved_thread_a = machine->save_registers();
+        verify_thread_b(true);
+        verify_thread_b(false);
+
+        // 2. Deterministic stop inside single-address execution hook (while re-arm single-step is pending).
+        stop_in_fault = false;
+        stop_in_exec = true;
+        machine->restore_registers(saved_thread_a);
+        machine->start();
+        EXPECT_EQ(exec_hook_hits, 1u);
+        EXPECT_EQ(unexpected_interrupt, -1);
+        EXPECT_EQ(machine->reg<uint64_t>(x86_register::rflags) & (uint64_t{1} << 8), 0u);
+        saved_thread_a = machine->save_registers();
+        verify_thread_b(true);
+        verify_thread_b(false);
+
+        // 3. Asynchronous stop synchronized on exec_hook entry (no fixed sleeps).
+        if (machine->is_stop_thread_safe())
+        {
+            stop_in_exec = false;
+            std::atomic_bool done{false};
+            std::jthread kicker([&] {
+                uint64_t handled_epoch = 0;
+                while (true)
+                {
+                    signaled_epoch.wait(handled_epoch, std::memory_order_acquire);
+                    if (done.load(std::memory_order_acquire))
+                    {
+                        break;
+                    }
+                    handled_epoch = signaled_epoch.load(std::memory_order_acquire);
+                    machine->stop();
+                }
+            });
+
+            for (uint64_t iter = 1; iter <= 16; ++iter)
+            {
+                const auto hits_before = exec_hook_hits;
+                machine->restore_registers(saved_thread_a);
+                armed_epoch.store(iter, std::memory_order_release);
+                machine->start();
+                ASSERT_GT(exec_hook_hits, hits_before);
+                ASSERT_EQ(unexpected_interrupt, -1);
+                ASSERT_EQ(machine->reg<uint64_t>(x86_register::rflags) & (uint64_t{1} << 8), 0u);
+                saved_thread_a = machine->save_registers();
+                verify_thread_b((iter % 2) == 0);
+            }
+
+            done.store(true, std::memory_order_release);
+            signaled_epoch.fetch_add(1, std::memory_order_release);
+            signaled_epoch.notify_one();
+        }
+
+        machine->delete_hook(sys_hook);
+        machine->delete_hook(exec_hook);
+        machine->delete_hook(fault_hook);
+        machine->delete_hook(int_hook);
+    }
 }
