@@ -1,8 +1,10 @@
 #pragma once
 
 #include <ranges>
-#include <fstream>
+#include <span>
 #include <algorithm>
+#include <filesystem>
+#include <vector>
 
 #include <utils/container.hpp>
 #include <platform/unicode.hpp>
@@ -14,6 +16,7 @@ namespace sogen
     {
         uint32_t type{};
         std::string name{};
+        std::u16string name_u16{};
         std::vector<std::byte> data{};
     };
 
@@ -35,15 +38,15 @@ namespace sogen
         {
         }
 
-        utils::unordered_insensitive_string_map<hive_key>& get_sub_keys(std::ifstream& file)
+        utils::unordered_insensitive_string_map<hive_key>& get_sub_keys(std::span<const std::byte> data)
         {
-            this->parse(file);
+            this->parse(data);
             return this->sub_keys_;
         }
 
-        const std::string_view* get_sub_key_name(std::ifstream& file, size_t index)
+        const std::string_view* get_sub_key_name(std::span<const std::byte> data, size_t index)
         {
-            this->parse(file);
+            this->parse(data);
 
             if (index >= sub_keys_by_index_.size())
             {
@@ -53,9 +56,9 @@ namespace sogen
             return &sub_keys_by_index_.at(index);
         }
 
-        hive_key* get_sub_key(std::ifstream& file, const std::string_view name)
+        hive_key* get_sub_key(std::span<const std::byte> data, const std::string_view name)
         {
-            auto& sub_keys = this->get_sub_keys(file);
+            auto& sub_keys = this->get_sub_keys(data);
             const auto entry = sub_keys.find(name);
 
             if (entry == sub_keys.end())
@@ -66,30 +69,30 @@ namespace sogen
             return &entry->second;
         }
 
-        hive_key* get_sub_key(std::ifstream& file, size_t index)
+        hive_key* get_sub_key(std::span<const std::byte> data, size_t index)
         {
-            return get_sub_key(file, *this->get_sub_key_name(file, index));
+            return get_sub_key(data, *this->get_sub_key_name(data, index));
         }
 
-        const hive_value* get_value(std::ifstream& file, std::string_view name);
-        const hive_value* get_value(std::ifstream& file, size_t index);
+        const hive_value* get_value(std::span<const std::byte> data, std::string_view name);
+        const hive_value* get_value(std::span<const std::byte> data, size_t index);
 
-        std::vector<std::byte> get_class_name(std::ifstream& file) const;
+        std::vector<std::byte> get_class_name(std::span<const std::byte> data) const;
 
         uint32_t get_max_sub_key_class_length() const
         {
             return this->class_.max_sub_key_class_length;
         }
 
-        size_t get_sub_key_count(std::ifstream& file)
+        size_t get_sub_key_count(std::span<const std::byte> data)
         {
-            this->parse(file);
+            this->parse(data);
             return this->sub_keys_.size();
         }
 
-        size_t get_value_count(std::ifstream& file)
+        size_t get_value_count(std::span<const std::byte> data)
         {
-            this->parse(file);
+            this->parse(data);
             return this->values_.size();
         }
 
@@ -112,8 +115,31 @@ namespace sogen
         const int value_offsets_{};
         const hive_key_class class_{};
 
-        void parse_subkey_list(std::ifstream& file, int32_t block_offset, bool allow_root_index);
-        void parse(std::ifstream& file);
+        void parse_subkey_list(std::span<const std::byte> data, int32_t block_offset, bool allow_root_index);
+        void parse(std::span<const std::byte> data);
+    };
+
+    class hive_backing
+    {
+      public:
+        explicit hive_backing(const std::filesystem::path& file_path);
+        ~hive_backing();
+
+        hive_backing(const hive_backing&) = delete;
+        hive_backing& operator=(const hive_backing&) = delete;
+        hive_backing(hive_backing&&) = delete;
+        hive_backing& operator=(hive_backing&&) = delete;
+
+        [[nodiscard]] std::span<const std::byte> view() const
+        {
+            return this->view_;
+        }
+
+      private:
+        std::span<const std::byte> view_{};
+        std::vector<std::byte> owned_{};
+        void* mapped_{};
+        size_t mapped_size_{};
     };
 
     class hive_parser
@@ -137,7 +163,7 @@ namespace sogen
                     return nullptr;
                 }
 
-                current_key = current_key->get_sub_key(this->file_, u16_to_u8(key_part.u16string()));
+                current_key = current_key->get_sub_key(this->backing_.view(), u16_to_u8(key_part.u16string()));
             }
 
             return current_key;
@@ -151,7 +177,7 @@ namespace sogen
                 return nullptr;
             }
 
-            return target_key->get_sub_key_name(this->file_, index);
+            return target_key->get_sub_key_name(this->backing_.view(), index);
         }
 
         [[nodiscard]] const hive_value* get_value(const std::filesystem::path& key, const std::string_view name)
@@ -162,7 +188,7 @@ namespace sogen
                 return nullptr;
             }
 
-            return sub_key->get_value(this->file_, name);
+            return sub_key->get_value(this->backing_.view(), name);
         }
 
         [[nodiscard]] const hive_value* get_value(const std::filesystem::path& key, size_t index)
@@ -173,16 +199,16 @@ namespace sogen
                 return nullptr;
             }
 
-            return sub_key->get_value(this->file_, index);
+            return sub_key->get_value(this->backing_.view(), index);
         }
 
-        std::ifstream& get_file()
+        [[nodiscard]] std::span<const std::byte> get_file() const
         {
-            return this->file_;
+            return this->backing_.view();
         }
 
       private:
-        std::ifstream file_{};
+        hive_backing backing_;
         hive_key root_key_;
     };
 

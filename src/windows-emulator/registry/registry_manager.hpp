@@ -71,6 +71,7 @@ namespace sogen
     {
         uint32_t type;
         std::string_view name;
+        std::u16string_view name_u16;
         std::span<const std::byte> data;
 
         bool is_dword() const
@@ -112,7 +113,7 @@ namespace sogen
     struct exposed_hive_key
     {
         hive_key& key;
-        std::ifstream& file;
+        std::span<const std::byte> file;
     };
 
     class registry_manager
@@ -156,6 +157,16 @@ namespace sogen
         std::optional<std::u16string> read_u16string(const registry_key& key, size_t index);
         void serialize_runtime_state(utils::buffer_serializer& buffer) const;
         void deserialize_runtime_state(utils::buffer_deserializer& buffer);
+
+        bool is_runtime_state_dirty() const
+        {
+            return this->runtime_state_dirty_;
+        }
+
+        void clear_runtime_state_dirty()
+        {
+            this->runtime_state_dirty_ = false;
+        }
 
       private:
         struct overlay_value
@@ -201,8 +212,11 @@ namespace sogen
         std::filesystem::path hive_path_{};
         hive_map hives_{};
         std::map<utils::path_key, utils::path_key> path_mapping_{};
+        mutable std::unordered_map<utils::path_key, utils::path_key> normalized_paths_{};
+        std::unordered_map<utils::path_key, std::pair<hive_parser*, hive_key*>> backing_keys_{};
         std::map<utils::path_key, overlay_bucket> overlay_values_{};
         std::map<utils::path_key, uint64_t> key_generations_{};
+        bool runtime_state_dirty_{false};
 
         static bool walk_values(const overlay_bucket* bucket, const std::optional<exposed_hive_key>& backing_key, bool skip_hive_values,
                                 const value_visitor& visit);
