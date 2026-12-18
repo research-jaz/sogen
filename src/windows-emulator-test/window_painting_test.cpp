@@ -5,6 +5,7 @@ namespace sogen::syscalls
     hdc handle_NtUserGetDC(const syscall_context& c, hwnd window);
     COLORREF handle_NtGdiSetPixel(const syscall_context& c, hdc dc, int x, int y, COLORREF color);
     BOOL handle_NtUserInvalidateRect(const syscall_context& c, hwnd hwnd, emulator_object<RECT> rect, BOOL erase);
+    BOOL handle_NtUserInvalidateRgn(const syscall_context& c, hwnd hwnd, handle region, BOOL erase);
     BOOL handle_NtUserRedrawWindow(const syscall_context& c, hwnd hwnd, emulator_object<RECT> update_rect, uint64_t update_rgn, UINT flags);
     BOOL handle_NtUserGetUpdateRect(const syscall_context& c, hwnd hwnd, emulator_object<RECT> rect, BOOL erase);
 }
@@ -222,5 +223,31 @@ namespace sogen::test
 
         this->redraw(top_level, RDW_VALIDATE | RDW_ALLCHILDREN);
         EXPECT_FALSE(this->needs_repaint(child));
+    }
+
+    TEST_F(WindowPaintingTest, InvalidateRgnUsesRegionBoundsAndHandlesEmptyOrNullRegions)
+    {
+        const auto top_level = this->create_window(0, WS_POPUP | WS_VISIBLE, {.left = 0, .top = 0, .right = 40, .bottom = 30});
+
+        const handle empty_rgn{.bits = 0x1001};
+        this->emu.process.gdi_regions[static_cast<uint32_t>(empty_rgn.bits)] = {};
+        EXPECT_TRUE(syscalls::handle_NtUserInvalidateRgn(this->context(), top_level, empty_rgn, FALSE));
+        EXPECT_FALSE(this->needs_repaint(top_level));
+
+        const handle multi_rgn{.bits = 0x1002};
+        this->emu.process.gdi_regions[static_cast<uint32_t>(multi_rgn.bits)] = {
+            {.left = 5, .top = 6, .right = 15, .bottom = 16},
+            {.left = 10, .top = 12, .right = 25, .bottom = 22},
+        };
+        EXPECT_TRUE(syscalls::handle_NtUserInvalidateRgn(this->context(), top_level, multi_rgn, FALSE));
+        EXPECT_EQ(std::tuple(5, 6, 25, 22), this->update_rect(top_level));
+
+        this->redraw(top_level, RDW_VALIDATE);
+        ASSERT_FALSE(this->needs_repaint(top_level));
+
+        EXPECT_TRUE(syscalls::handle_NtUserInvalidateRgn(this->context(), top_level, handle{.bits = 0}, TRUE));
+        EXPECT_EQ(std::tuple(0, 0, 40, 30), this->update_rect(top_level));
+
+        EXPECT_FALSE(syscalls::handle_NtUserInvalidateRgn(this->context(), 0xDEAD, handle{.bits = 0}, FALSE));
     }
 }

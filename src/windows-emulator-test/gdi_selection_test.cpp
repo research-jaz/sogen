@@ -3,6 +3,7 @@
 namespace sogen::syscalls
 {
     uint64_t handle_NtGdiCreateCompatibleDC(const syscall_context& c, hdc dc);
+    uint32_t handle_NtGdiGetDCDpiScaleValue(const syscall_context& c, hdc dc);
     uint64_t handle_NtGdiCreateBitmap(const syscall_context& c, uint32_t width, uint32_t height, uint32_t planes, uint32_t bits_pixel,
                                       emulator_pointer bits);
     uint64_t handle_NtGdiSelectBitmap(const syscall_context& c, hdc dc, handle bitmap);
@@ -43,6 +44,7 @@ namespace sogen::test
         constexpr uint32_t k_stock_null_pen = 8;
         constexpr uint32_t k_stock_dc_brush = 18;
         constexpr uint32_t k_stock_dc_pen = 19;
+        constexpr uint32_t k_stock_handle_mask = 0x00800000;
         constexpr uint64_t k_dc_attr_brush = 0xA0;
         constexpr uint64_t k_dc_attr_pen = 0xA8;
         constexpr uint64_t k_dc_attr_dc_brush_color = 0xC4;
@@ -194,6 +196,8 @@ namespace sogen::test
         for (size_t i = 0; i < objects.size(); ++i)
         {
             ASSERT_NE(0u, objects[i]) << i;
+            EXPECT_EQ(k_stock_handle_mask, objects[i] & k_stock_handle_mask) << i;
+            EXPECT_EQ(0u, this->entry(objects[i]).Owner) << i;
             for (size_t j = 0; j < i; ++j)
             {
                 EXPECT_NE(objects[j], objects[i]) << j << " " << i;
@@ -318,6 +322,11 @@ namespace sogen::test
 
         this->select_like_gdi32(k_dc_attr_pen, this->stock_object(k_stock_black_pen));
         EXPECT_EQ(0x000000u, this->line_color());
+    }
+
+    TEST_F(GdiSelectionTest, NormalDpiDcHasUnitScale)
+    {
+        EXPECT_EQ(1u, syscalls::handle_NtGdiGetDCDpiScaleValue(this->context(), this->dc));
     }
 
     TEST_F(GdiSelectionTest, PatBltRasterOperationsWithoutThePatternIgnoreTheBrush)

@@ -11,6 +11,9 @@ namespace sogen::syscalls
     uint64_t handle_NtGdiSelectBrushLocal(const syscall_context& c, hdc dc, uint32_t brush, emulator_pointer old_brush_ptr);
     uint64_t handle_NtGdiSelectPenLocal(const syscall_context& c, hdc dc, uint32_t pen, emulator_pointer old_pen_ptr);
     BOOL handle_NtGdiRectangle(const syscall_context& c, hdc dc, LONG left, LONG top, LONG right, LONG bottom);
+    BOOL handle_NtGdiGradientFill(const syscall_context& c, hdc dc, emulator_pointer vertices, ULONG vertex_count, emulator_pointer mesh,
+                                  ULONG mesh_count, ULONG mode);
+    uint32_t handle_NtGdiGetFontUnicodeRanges(const syscall_context& c, hdc dc, emulator_pointer glyph_set);
     COLORREF handle_NtGdiSetPixel(const syscall_context& c, hdc dc, int x, int y, COLORREF color);
     COLORREF handle_NtGdiGetPixel(const syscall_context& c, hdc dc, int x, int y);
 }
@@ -374,5 +377,62 @@ namespace sogen::test
             EXPECT_EQ(entry.fill, this->pixel(10, 9)) << "rop2 " << static_cast<int>(entry.rop2);
             EXPECT_EQ(k_background, this->pixel(12, 5)) << "rop2 " << static_cast<int>(entry.rop2);
         }
+    }
+
+    TEST_F(GdiRectangleTest, GradientFillHorizontalRendersEndpointsAndRejectsInvalidIndices)
+    {
+        this->reset_canvas();
+
+        struct trivertex
+        {
+            LONG x;
+            LONG y;
+            uint16_t red;
+            uint16_t green;
+            uint16_t blue;
+            uint16_t alpha;
+        };
+
+        struct gradient_rect
+        {
+            ULONG upper_left;
+            ULONG lower_right;
+        };
+
+        const auto buf = this->emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const std::array<trivertex, 2> vertices{{
+            {.x = 2, .y = 2, .red = 0xFF00, .green = 0x0000, .blue = 0x0000, .alpha = 0},
+            {.x = 10, .y = 6, .red = 0x0000, .green = 0x0000, .blue = 0xFF00, .alpha = 0},
+        }};
+        const gradient_rect rect{.upper_left = 0, .lower_right = 1};
+        this->emu.memory.write_memory(buf, vertices.data(), sizeof(vertices));
+        this->emu.memory.write_memory(buf + 0x100, &rect, sizeof(rect));
+
+        EXPECT_EQ(TRUE, syscalls::handle_NtGdiGradientFill(this->context(), this->dc, buf, 2, buf + 0x100, 1, 0));
+        EXPECT_EQ(k_red, this->pixel(2, 2));
+        EXPECT_NE(k_background, this->pixel(9, 5));
+        EXPECT_EQ(k_background, this->pixel(10, 5));
+
+        const gradient_rect bad_rect{.upper_left = 0, .lower_right = 9};
+        this->emu.memory.write_memory(buf + 0x100, &bad_rect, sizeof(bad_rect));
+        EXPECT_EQ(FALSE, syscalls::handle_NtGdiGradientFill(this->context(), this->dc, buf, 2, buf + 0x100, 1, 0));
+    }
+
+    TEST_F(GdiRectangleTest, GetFontUnicodeRangesReturnsSizeAndWritesGlyphset)
+    {
+        this->reset_canvas();
+
+        EXPECT_EQ(0u, syscalls::handle_NtGdiGetFontUnicodeRanges(this->context(), 0, 0));
+
+        const auto required = syscalls::handle_NtGdiGetFontUnicodeRanges(this->context(), this->dc, 0);
+        ASSERT_EQ(20u, required);
+
+        const auto buf = this->emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        ASSERT_EQ(required, syscalls::handle_NtGdiGetFontUnicodeRanges(this->context(), this->dc, buf));
+
+        EXPECT_EQ(required, this->emu.memory.read_memory<uint32_t>(buf));
+        EXPECT_EQ(1u, this->emu.memory.read_memory<uint32_t>(buf + 12));
+        EXPECT_EQ(0x20u, this->emu.memory.read_memory<uint16_t>(buf + 16));
+        EXPECT_EQ(95u, this->emu.memory.read_memory<uint16_t>(buf + 18));
     }
 }
