@@ -4,4 +4,5 @@
 namespace sogen::sxs
 {
     lpc_request_result handle_create_activation_context(windows_emulator& win_emu, const lpc_request_context& request);
+    NTSTATUS handle_wow64_create_activation_context(windows_emulator& win_emu, uint32_t request_address);
 }
