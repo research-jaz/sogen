@@ -400,6 +400,87 @@ namespace sogen::test
         EXPECT_EQ(contents, read_host_file(this->root / "c" / "new.bin"));
     }
 
+    TEST_F(FileSystemTest, SnapshotRestoreRejectsAMissingReadOnlyBackingFile)
+    {
+        const windows_path path{'c', {u"read-only.bin"}};
+        constexpr std::string_view contents = "snapshot";
+        std::ofstream{this->root / "c" / "read-only.bin", std::ios::binary} << contents;
+        file_system fs{this->root, filesystem_mode::read_only};
+
+        guest_file file{fs, path, u"rb", fs.open(path, u"rb").file};
+        ASSERT_TRUE(file);
+
+        utils::buffer_serializer serializer{};
+        serializer.write(file);
+        ASSERT_TRUE(std::filesystem::remove(this->root / "c" / "read-only.bin"));
+
+        utils::buffer_deserializer deserializer{serializer};
+        deserializer.register_factory<file_system_wrapper>([&] { return file_system_wrapper{fs}; });
+        guest_file restored{};
+        EXPECT_THROW(deserializer.read(restored), std::runtime_error);
+    }
+
+    TEST_F(FileSystemTest, SnapshotRestoreRecreatesMissingWritableBackingFile)
+    {
+        file_system fs{this->root, filesystem_mode::read_write};
+        const windows_path path{'c', {u"temporary.bin"}};
+        std::ofstream{this->root / "c" / "temporary.bin", std::ios::binary} << "snapshot";
+        guest_file file{fs, path, u"w+b", fs.open(path, u"r+b").file};
+        ASSERT_TRUE(file);
+        ASSERT_TRUE(file.seek_to(4));
+
+        utils::buffer_serializer serializer{};
+        serializer.write(file);
+        ASSERT_TRUE(std::filesystem::remove(this->root / "c" / "temporary.bin"));
+
+        utils::buffer_deserializer deserializer{serializer};
+        deserializer.register_factory<file_system_wrapper>([&] { return file_system_wrapper{fs}; });
+        guest_file restored{};
+        deserializer.read(restored);
+
+        EXPECT_EQ(4, restored.tell());
+        EXPECT_EQ("shot", read_guest_file(restored, 16));
+    }
+
+    TEST_F(FileSystemTest, SnapshotRestoreUsesAnExplicitlyRemappedBackingFile)
+    {
+        const windows_path path{'c', {u"input.bin"}};
+        const auto saved_path = this->root / "saved-input.bin";
+        const auto remapped_path = this->root / "remapped-input.bin";
+        std::ofstream{saved_path, std::ios::binary} << "snapshot";
+        std::ofstream{remapped_path, std::ios::binary} << "mutated!";
+        file_system saved_fs{this->root, filesystem_mode::read_only};
+        file_system restored_fs{this->root, filesystem_mode::read_only};
+        saved_fs.map(path, saved_path, filesystem_mode::read_write);
+        restored_fs.map(path, remapped_path, filesystem_mode::read_write);
+        guest_file file{saved_fs, path, u"rb", saved_fs.open(path, u"rb").file};
+        ASSERT_TRUE(file.seek_to(4));
+
+        utils::buffer_serializer serializer{};
+        serializer.write(file);
+        utils::buffer_deserializer deserializer{serializer};
+        deserializer.register_factory<file_system_wrapper>([&] { return file_system_wrapper{restored_fs}; });
+
+        guest_file restored{};
+        deserializer.read(restored);
+        EXPECT_EQ(4, restored.tell());
+        EXPECT_EQ("ted!", read_guest_file(restored, 16));
+    }
+
+    TEST_F(FileSystemTest, ReadOnlyOpenFileSnapshotSizeIsIndependentOfFileSize)
+    {
+        const windows_path path{'c', {u"large.bin"}};
+        std::ofstream{this->root / "c" / "large.bin", std::ios::binary} << "x";
+        std::filesystem::resize_file(this->root / "c" / "large.bin", 64 * 1024 * 1024);
+        file_system fs{this->root, filesystem_mode::read_only};
+        guest_file file{fs, path, u"rb", fs.open(path, u"rb").file};
+        ASSERT_TRUE(file);
+
+        utils::buffer_serializer serializer{};
+        serializer.write(file);
+        EXPECT_LT(serializer.size(), 1024u);
+    }
+
     TEST_F(FileSystemTest, SnapshotRestoreKeepsDeletePendingAndItsPosixOwner)
     {
         file_system saved_fs{this->root, filesystem_mode::read_write};

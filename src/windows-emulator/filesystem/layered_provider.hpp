@@ -117,6 +117,7 @@ namespace sogen
         NTSTATUS create_directory(const windows_path& path) override;
         NTSTATUS rename(const windows_path& from, const windows_path& to) override;
         NTSTATUS remove(const windows_path& path) override;
+        bool has_upper_entry(const windows_path& path) const;
 
       private:
         friend class cow_file;

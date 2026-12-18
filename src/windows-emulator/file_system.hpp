@@ -68,10 +68,13 @@ namespace sogen
         std::vector<directory_entry> list_directory(const windows_path& path) const;
         std::vector<std::u16string> list_directory_names(const windows_path& path) const;
         bool is_writable(const windows_path& path) const;
+        bool is_explicit_mount(const windows_path& path) const;
+        bool is_copy_on_write_entry(const windows_path& path) const;
 
         open_result open(const windows_path& path, const std::u16string& mode);
         open_result open_read(const windows_path& path) const;
         NTSTATUS create_directory(const windows_path& path);
+        NTSTATUS create_directories(const windows_path& path);
         NTSTATUS rename(const windows_path& from, const windows_path& to);
         NTSTATUS remove(const windows_path& path);
 
