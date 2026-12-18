@@ -143,7 +143,6 @@ namespace sogen
             auto key = read_unicode_string(c.emu, attributes.ObjectName);
 
             const registry_key* parent_handle = nullptr;
-            std::u16string relative_key{};
             if (attributes.RootDirectory)
             {
                 parent_handle = c.proc.registry_keys.get(attributes.RootDirectory);
@@ -152,15 +151,19 @@ namespace sogen
                     return status;
                 }
 
-                relative_key = std::move(key);
-                auto full_path = (parent_handle->hive.get() / parent_handle->path.get() / relative_key).u16string();
-                std::ranges::replace(full_path, u'/', u'\\');
-                key = std::move(full_path);
+                if (c.win_emu.callbacks.on_generic_access)
+                {
+                    auto full_path = (parent_handle->hive.get() / parent_handle->path.get() / key).u16string();
+                    std::ranges::replace(full_path, u'/', u'\\');
+                    c.win_emu.callbacks.on_generic_access("Registry key", full_path);
+                }
+            }
+            else if (c.win_emu.callbacks.on_generic_access)
+            {
+                c.win_emu.callbacks.on_generic_access("Registry key", key);
             }
 
-            c.win_emu.callbacks.on_generic_access("Registry key", key);
-
-            auto entry = parent_handle ? c.win_emu.registry.get_sub_key(*parent_handle, relative_key) : c.win_emu.registry.get_key({key});
+            auto entry = parent_handle ? c.win_emu.registry.get_sub_key(*parent_handle, key) : c.win_emu.registry.get_key({key});
             if (!entry.has_value())
             {
                 return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -412,7 +415,13 @@ namespace sogen
                 return STATUS_OBJECT_NAME_NOT_FOUND;
             }
 
-            const auto original_name = u8_to_u16(value->name);
+            std::u16string converted_original_name{};
+            auto original_name = value->name_u16;
+            if (original_name.empty() && !value->name.empty())
+            {
+                converted_original_name = u8_to_u16(value->name);
+                original_name = converted_original_name;
+            }
 
             if (key_value_information_class == KeyValueBasicInformation)
             {
@@ -709,6 +718,17 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
+        NTSTATUS handle_NtFlushKey(const syscall_context& c, const handle key_handle)
+        {
+            const auto* key = c.proc.registry_keys.get(key_handle);
+            if (!key)
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            return STATUS_SUCCESS;
+        }
+
         NTSTATUS handle_NtDeleteKey(const syscall_context& c, const handle key_handle)
         {
             const auto* key = c.proc.registry_keys.get(key_handle);
@@ -988,7 +1008,13 @@ namespace sogen
                 return STATUS_NO_MORE_ENTRIES;
             }
 
-            const auto value_name_u16 = u8_to_u16(value->name);
+            std::u16string converted_name{};
+            auto value_name_u16 = value->name_u16;
+            if (value_name_u16.empty() && !value->name.empty())
+            {
+                converted_name = u8_to_u16(value->name);
+                value_name_u16 = converted_name;
+            }
 
             if (key_value_information_class == KeyValueBasicInformation)
             {
