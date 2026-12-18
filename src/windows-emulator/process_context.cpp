@@ -396,6 +396,18 @@ namespace sogen
             proc_params.Environment = allocator.copy_string(u"=::=::\\");
 
             const auto env_map = get_environment_variables(win_emu.registry, version, app_settings);
+            for (const auto key : {std::u16string_view{u"USERPROFILE"}, std::u16string_view{u"LOCALAPPDATA"}, std::u16string_view{u"TEMP"},
+                                   std::u16string_view{u"APPDATA"}})
+            {
+                if (const auto entry = env_map.find(std::u16string{key}); entry != env_map.end() && !entry->second.empty())
+                {
+                    const windows_path profile_dir{entry->second};
+                    if (win_emu.file_sys.is_writable(profile_dir))
+                    {
+                        (void)win_emu.file_sys.create_directories(profile_dir);
+                    }
+                }
+            }
             for (const auto& [name, value] : env_map)
             {
                 std::u16string entry;
@@ -650,7 +662,45 @@ namespace sogen
         initialize_user_code_page_tables(win_emu);
 
         this->accessibility.load(user_profile{win_emu.registry}, this->key_state);
-        this->user_handles.get_server_info().access([&](USER_SERVERINFO& server_info) { this->accessibility.publish(server_info); });
+        this->user_handles.get_server_info().access([&](USER_SERVERINFO& server_info) {
+            // Nonclient frame/caption metrics remain aligned with window::nonclient_insets().
+            server_info.systemMetrics[9] = 17;    // SM_CYVTHUMB
+            server_info.systemMetrics[16] = 1920; // SM_CXFULLSCREEN
+            server_info.systemMetrics[17] = 1017; // SM_CYFULLSCREEN
+            server_info.systemMetrics[30] = 36;   // SM_CXSIZE
+            server_info.systemMetrics[31] = 22;   // SM_CYSIZE
+            server_info.systemMetrics[36] = 4;    // SM_CXDOUBLECLK
+            server_info.systemMetrics[37] = 4;    // SM_CYDOUBLECLK
+            server_info.systemMetrics[38] = 75;   // SM_CXICONSPACING
+            server_info.systemMetrics[39] = 75;   // SM_CYICONSPACING
+            server_info.systemMetrics[47] = 160;  // SM_CXMINSPACING
+            server_info.systemMetrics[48] = 24;   // SM_CYMINSPACING
+            server_info.systemMetrics[52] = 22;   // SM_CXSMSIZE
+            server_info.systemMetrics[53] = 22;   // SM_CYSMSIZE
+            server_info.systemMetrics[54] = 19;   // SM_CXMENUSIZE
+            server_info.systemMetrics[55] = 19;   // SM_CYMENUSIZE
+            server_info.systemMetrics[57] = 160;  // SM_CXMINIMIZED
+            server_info.systemMetrics[58] = 24;   // SM_CYMINIMIZED
+            server_info.systemMetrics[59] = 1940; // SM_CXMAXTRACK
+            server_info.systemMetrics[60] = 1100; // SM_CYMAXTRACK
+            server_info.systemMetrics[61] = 1936; // SM_CXMAXIMIZED
+            server_info.systemMetrics[62] = 1056; // SM_CYMAXIMIZED
+            server_info.systemMetrics[71] = 15;   // SM_CXMENUCHECK
+            server_info.systemMetrics[72] = 15;   // SM_CYMENUCHECK
+            server_info.systemMetrics[80] = 1;    // SM_CMONITORS
+
+            constexpr std::array<std::pair<size_t, size_t>, 30> dpi_dependent_metric_slots{{
+                {2, 0},   {3, 1},   {4, 2},   {9, 3},   {10, 4},  {11, 5},  {12, 6},  {13, 7},  {14, 8},  {15, 9},
+                {20, 10}, {21, 11}, {30, 12}, {31, 13}, {32, 14}, {33, 15}, {34, 16}, {35, 17}, {38, 18}, {39, 19},
+                {49, 20}, {50, 21}, {51, 22}, {52, 23}, {53, 24}, {54, 25}, {55, 26}, {71, 27}, {72, 28}, {92, 29},
+            }};
+            for (const auto& [metric, slot] : dpi_dependent_metric_slots)
+            {
+                server_info.dpiDependentSystemMetrics[slot] = server_info.systemMetrics[metric];
+            }
+
+            this->accessibility.publish(server_info);
+        });
 
         auto [mh, monitor_obj] = this->user_handles.allocate_object<USER_MONITOR>(handle_types::monitor);
         this->default_monitor_handle = mh;
@@ -1205,7 +1255,8 @@ namespace sogen
         return installed;
     }
 
-    void process_context::serialize(utils::buffer_serializer& buffer, const emulator_thread* active_thread) const
+    void process_context::serialize(utils::buffer_serializer& buffer, const emulator_thread* active_thread,
+                                    snapshot_surface_spans* surface_spans) const
     {
         buffer.write_vector(this->sid);
         buffer.write(this->shared_section_address);
@@ -1242,11 +1293,20 @@ namespace sogen
         buffer.write_map(this->pending_alpc_reply_views);
         buffer.write_map(this->gdi_dc_states);
         buffer.write_map(this->gdi_dc_save_states);
+        const auto bitmap_offset = buffer.size();
         buffer.write_map(this->gdi_bitmap_surfaces);
+        const auto bitmap_size = buffer.size() - bitmap_offset;
         buffer.write_map(this->gdi_fonts);
         buffer.write_map(this->gdi_regions);
         buffer.write_map(this->gdi_palettes);
+        const auto window_offset = buffer.size();
         buffer.write_map(this->gdi_window_surfaces);
+        const auto window_size = buffer.size() - window_offset;
+        if (surface_spans != nullptr)
+        {
+            surface_spans->bitmap_surfaces_size = bitmap_size;
+            surface_spans->window_surfaces_size = window_size;
+        }
         buffer.write(this->dxgk);
         buffer.write_optional(this->etw_notification_event);
         buffer.write(this->mouse_capture_window);
@@ -1319,6 +1379,7 @@ namespace sogen
         buffer.write(this->clipboard);
         buffer.write(this->accessibility);
         buffer.write_map(this->classes);
+        buffer.write_map(this->callproc_handles);
 
         buffer.write_map(this->apiset);
         buffer.write_map(this->knowndlls32_sections);
@@ -1345,7 +1406,15 @@ namespace sogen
         buffer.write(active_thread ? this->threads.index_of(*active_thread).value_or(0) : 0);
     }
 
-    void process_context::deserialize(utils::buffer_deserializer& buffer, emulator_thread*& active_thread)
+    void process_context::capture_snapshot_surfaces(const snapshot_surface_spans& spans)
+    {
+        this->snapshot_surface_spans_ = spans;
+        this->snapshot_gdi_bitmap_surfaces_ = this->gdi_bitmap_surfaces;
+        this->snapshot_gdi_window_surfaces_ = this->gdi_window_surfaces;
+        this->has_snapshot_surfaces_ = true;
+    }
+
+    void process_context::deserialize(utils::buffer_deserializer& buffer, emulator_thread*& active_thread, const bool use_snapshot_cache)
     {
         buffer.read_vector(this->sid);
         buffer.read(this->shared_section_address);
@@ -1387,11 +1456,28 @@ namespace sogen
         buffer.read_map(this->pending_alpc_reply_views);
         buffer.read_map(this->gdi_dc_states);
         buffer.read_map(this->gdi_dc_save_states);
-        buffer.read_map(this->gdi_bitmap_surfaces);
+        if (use_snapshot_cache && this->has_snapshot_surfaces_)
+        {
+            buffer.skip_bytes(this->snapshot_surface_spans_.bitmap_surfaces_size);
+            this->gdi_bitmap_surfaces = this->snapshot_gdi_bitmap_surfaces_;
+        }
+        else
+        {
+            buffer.read_map(this->gdi_bitmap_surfaces);
+            this->has_snapshot_surfaces_ = false;
+        }
         buffer.read_map(this->gdi_fonts);
         buffer.read_map(this->gdi_regions);
         buffer.read_map(this->gdi_palettes);
-        buffer.read_map(this->gdi_window_surfaces);
+        if (use_snapshot_cache && this->has_snapshot_surfaces_)
+        {
+            buffer.skip_bytes(this->snapshot_surface_spans_.window_surfaces_size);
+            this->gdi_window_surfaces = this->snapshot_gdi_window_surfaces_;
+        }
+        else
+        {
+            buffer.read_map(this->gdi_window_surfaces);
+        }
         buffer.read(this->dxgk);
         buffer.read_optional(this->etw_notification_event);
         buffer.read(this->mouse_capture_window);
@@ -1464,6 +1550,7 @@ namespace sogen
         buffer.read(this->clipboard);
         buffer.read(this->accessibility);
         buffer.read_map(this->classes);
+        buffer.read_map(this->callproc_handles);
 
         buffer.read_map(this->apiset);
         buffer.read_map(this->knowndlls32_sections);

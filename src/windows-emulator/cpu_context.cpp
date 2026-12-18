@@ -48,6 +48,15 @@ namespace sogen
             context.EFlags = control.eflags;
         }
 
+        void initialize_legacy_extension(CONTEXT_EX& extension)
+        {
+            extension.All.Offset = extension.Legacy.Offset = -static_cast<LONG>(sizeof(CONTEXT64));
+            extension.All.Length = sizeof(CONTEXT64) + sizeof(CONTEXT_EX);
+            extension.Legacy.Length = sizeof(CONTEXT64);
+            // RtlInitializeExtendedContext2 uses this sentinel when CONTEXT_XSTATE is absent.
+            extension.XState.Offset = 33;
+        }
+
         void restore(x86_64_cpu& emu, const CONTEXT64& context, const bool wow64_process, const context_verification verification)
         {
             if ((context.ContextFlags & CONTEXT_DEBUG_REGISTERS_64) == CONTEXT_DEBUG_REGISTERS_64)

@@ -794,6 +794,7 @@ namespace sogen
                 });
                 teb_obj.Win32ClientInfo.arr[4] = desktop_info_obj.value();
                 teb_obj.Win32ClientInfo.arr[29] = USER_DEFAULT_DPI_CONTEXT;
+                teb_obj.Win32ClientInfo.arr[35] = this->gs_segment->reserve<uint64_t>().value();
 
                 this->client_thread_info = this->gs_segment->reserve<USER_CLIENTTHREADINFO>();
                 teb_obj.Win32ClientInfo.arr[12] = this->client_thread_info->value();
@@ -885,6 +886,7 @@ namespace sogen
             });
             teb_obj.Win32ClientInfo.arr[4] = desktop_info_obj.value();
             teb_obj.Win32ClientInfo.arr[29] = USER_DEFAULT_DPI_CONTEXT;
+            teb_obj.Win32ClientInfo.arr[35] = this->gs_segment->reserve<uint64_t>().value();
 
             this->client_thread_info = this->gs_segment->reserve<USER_CLIENTTHREADINFO>();
             teb_obj.Win32ClientInfo.arr[12] = this->client_thread_info->value();
@@ -2333,9 +2335,13 @@ namespace sogen
         ctx.Rip = context.rtl_user_thread_start;
         ctx.Rcx = this->start_address;
         ctx.Rdx = this->argument;
+        CONTEXT_EX extension{};
+        cpu_context::initialize_legacy_extension(extension);
 
-        const auto ctx_obj = allocate_object_on_stack<CONTEXT64>(emu);
-        ctx_obj.write(ctx);
+        using initial_context_storage = std::array<std::byte, sizeof(CONTEXT64) + sizeof(CONTEXT_EX)>;
+        const auto ctx_obj = allocate_object_on_stack<initial_context_storage>(emu);
+        emulator_object<CONTEXT64>{emu.memory(), ctx_obj.value()}.write(ctx);
+        emulator_object<CONTEXT_EX>{emu.memory(), ctx_obj.value() + sizeof(CONTEXT64)}.write(extension);
 
         unalign_stack(emu);
 

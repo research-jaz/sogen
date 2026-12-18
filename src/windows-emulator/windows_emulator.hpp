@@ -43,6 +43,12 @@ namespace sogen
         using continuation = instruction_hook_continuation;
 
         opt_func<void()> on_exception{};
+        opt_func<void(NTSTATUS status, uint64_t address)> on_first_chance_exception{};
+        opt_func<void(NTSTATUS status, uint64_t address)> on_unhandled_exception{};
+        opt_func<void(NTSTATUS status)> on_hard_error{};
+        opt_func<bool()> on_idle{};
+        opt_func<void(guest_cpu& cpu, std::u16string_view path)> on_file_opened{};
+        opt_func<bool(guest_cpu& cpu, std::u16string_view path)> on_before_file_read{};
 
         opt_func<void(uint64_t address, uint64_t length, memory_permission)> on_memory_protect{};
         opt_func<void(uint64_t address, uint64_t length, memory_permission, bool commit)> on_memory_allocate{};
@@ -210,6 +216,7 @@ namespace sogen
         // Set while this vCPU waits in wait_for_thread_registers or runs a host call through run_without_kernel_lock.
         // Its active thread's registers are saved meanwhile, and it reloads them before it continues.
         bool active_thread_saved{false};
+        size_t syscalls_since_schedule{};
 
         void set_active_thread(emulator_thread* thread)
         {
@@ -217,6 +224,7 @@ namespace sogen
             if (thread)
             {
                 thread->last_vcpu = this;
+                this->syscalls_since_schedule = 0;
             }
         }
 
@@ -305,6 +313,22 @@ namespace sogen
         void finish_guest_completion(uint64_t id);
         void apply_guest_completions(bool finish_all);
         void apply_pending_guest_event_signals();
+
+        struct interrupt_worker_state
+        {
+            std::mutex mutex{};
+            std::condition_variable cv{};
+            std::thread thread{};
+            std::atomic<bool> shutdown{false};
+            std::atomic<bool> active{false};
+            std::atomic<bool> in_critical{false};
+            std::atomic<bool> sleeping{false};
+            std::atomic<uint64_t> run_generation{0};
+            std::atomic<int64_t> deadline_ns{0};
+            kusd_clock* clock{};
+        };
+
+        interrupt_worker_state interrupt_worker_{};
 
       public:
         const std::filesystem::path emulation_root{};
@@ -761,8 +785,16 @@ namespace sogen
 
         void setup_process_if_necessary();
 
-        void start(size_t count = 0);
+        void start(size_t count = 0, std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
         void stop();
+        void stop_from_vcpu(guest_cpu& current_cpu);
+
+        void set_fast_forward_idle_time(const bool enabled)
+        {
+            this->fast_forward_idle_time_ = enabled;
+        }
+
+        void schedule_after_syscall(vcpu_context& vcpu);
 
         // Stops the process for a snapshot: right away, or at the end of the next frame of a device that waits for one.
         void request_suspend();
@@ -913,6 +945,8 @@ namespace sogen
         std::atomic_bool should_stop{false};
         std::atomic_bool page_protection_check_due_{false};
         bool thread_stacks_committed_in_full_{false};
+        bool fast_forward_idle_time_{false};
+        std::optional<std::chrono::steady_clock::time_point> run_deadline_{};
 
         // The emulator kernel lock: held by all code touching shared kernel state,
         // released while guest code executes (docs/multi-vcpu-design.md, section 7).
@@ -940,7 +974,14 @@ namespace sogen
         std::unordered_map<uint16_t, uint16_t> port_mappings_{};
 
         std::vector<std::byte> process_snapshot_{};
-        // std::optional<process_context> process_snapshot_{};
+        bool process_snapshot_dirty_tracking_{false};
+        uint64_t process_snapshot_memory_layout_signature_{0};
+        size_t process_snapshot_registry_size_{0};
+        size_t process_snapshot_memory_size_{0};
+        size_t process_snapshot_modules_size_{0};
+        size_t process_snapshot_dispatcher_size_{0};
+        size_t process_snapshot_section_views_size_{0};
+        std::vector<memory_manager::snapshot_span> process_snapshot_memory_spans_{};
 
         stop_reason last_stop_reason_{stop_reason::none};
         std::string last_stop_detail_{};

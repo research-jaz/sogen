@@ -95,40 +95,209 @@ namespace sogen
         }
     };
 
+    class cow_pixel_buffer
+    {
+      public:
+        cow_pixel_buffer() = default;
+
+        cow_pixel_buffer(std::vector<uint32_t> pixels)
+            : data_(pixels.empty() ? nullptr : std::make_shared<std::vector<uint32_t>>(std::move(pixels)))
+        {
+        }
+
+        cow_pixel_buffer& operator=(std::vector<uint32_t> pixels)
+        {
+            this->data_ = pixels.empty() ? nullptr : std::make_shared<std::vector<uint32_t>>(std::move(pixels));
+            return *this;
+        }
+
+        bool empty() const noexcept
+        {
+            return !this->data_ || this->data_->empty();
+        }
+
+        size_t size() const noexcept
+        {
+            return this->data_ ? this->data_->size() : 0;
+        }
+
+        const uint32_t* data() const noexcept
+        {
+            return this->data_ ? this->data_->data() : nullptr;
+        }
+
+        uint32_t* data()
+        {
+            this->detach();
+            return this->data_->data();
+        }
+
+        const uint32_t& operator[](const size_t index) const
+        {
+            return (*this->data_)[index];
+        }
+
+        uint32_t& operator[](const size_t index)
+        {
+            this->detach();
+            return (*this->data_)[index];
+        }
+
+        auto begin() const noexcept
+        {
+            return this->data_ ? this->data_->cbegin() : empty_vector().cbegin();
+        }
+
+        auto end() const noexcept
+        {
+            return this->data_ ? this->data_->cend() : empty_vector().cend();
+        }
+
+        void clear() noexcept
+        {
+            this->data_.reset();
+        }
+
+        void assign(const size_t count, const uint32_t value)
+        {
+            if (count == 0)
+            {
+                this->data_.reset();
+                return;
+            }
+            if (!this->data_ || this->data_.use_count() > 1)
+            {
+                this->data_ = std::make_shared<std::vector<uint32_t>>(count, value);
+            }
+            else
+            {
+                this->data_->assign(count, value);
+            }
+        }
+
+        template <typename InputIt>
+        void assign(InputIt first, InputIt last)
+        {
+            if (first == last)
+            {
+                this->data_.reset();
+                return;
+            }
+            if (!this->data_ || this->data_.use_count() > 1)
+            {
+                this->data_ = std::make_shared<std::vector<uint32_t>>(first, last);
+            }
+            else
+            {
+                this->data_->assign(first, last);
+            }
+        }
+
+        void resize(const size_t count, const uint32_t value = 0)
+        {
+            if (count == 0)
+            {
+                this->data_.reset();
+                return;
+            }
+            this->detach();
+            this->data_->resize(count, value);
+        }
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write_vector(this->data_ ? *this->data_ : empty_vector());
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            const auto count = buffer.read<uint64_t>();
+            if (count == 0)
+            {
+                buffer.read(nullptr, 0);
+                this->data_.reset();
+                return;
+            }
+            if (count > buffer.get_remaining_size() / sizeof(uint32_t))
+            {
+                throw std::runtime_error("Out of bounds read from byte buffer");
+            }
+            auto vec = std::make_shared<std::vector<uint32_t>>(static_cast<size_t>(count));
+            buffer.read(vec->data(), vec->size() * sizeof(uint32_t));
+            this->data_ = std::move(vec);
+        }
+
+      private:
+        static const std::vector<uint32_t>& empty_vector() noexcept
+        {
+            static const std::vector<uint32_t> empty{};
+            return empty;
+        }
+
+        void detach()
+        {
+            if (!this->data_)
+            {
+                this->data_ = std::make_shared<std::vector<uint32_t>>();
+            }
+            else if (this->data_.use_count() > 1)
+            {
+                this->data_ = std::make_shared<std::vector<uint32_t>>(*this->data_);
+            }
+        }
+
+        std::shared_ptr<std::vector<uint32_t>> data_{};
+    };
+
     struct gdi_bitmap_surface
     {
         uint32_t width{};
         uint32_t height{};
-        std::vector<uint32_t> pixels{};
+        cow_pixel_buffer pixels{};
 
         emulator_pointer guest_bits{};
         uint32_t guest_stride{};
         uint32_t guest_bpp{32};
         bool guest_top_down{};
         bool guest_owns_memory{};
+        bool is_dib_section{};
+        EMU_BITMAPINFOHEADER dib_header{};
+        std::array<uint32_t, 3> dib_bitfields{};
+        uint64_t dib_section{};
+        uint32_t dib_offset{};
 
         void serialize(utils::buffer_serializer& buffer) const
         {
             buffer.write(this->width);
             buffer.write(this->height);
-            buffer.write_vector(this->pixels);
+            this->pixels.serialize(buffer);
             buffer.write(this->guest_bits);
             buffer.write(this->guest_stride);
             buffer.write(this->guest_bpp);
             buffer.write(this->guest_top_down);
             buffer.write(this->guest_owns_memory);
+            buffer.write(this->is_dib_section);
+            buffer.write(this->dib_header);
+            buffer.write(this->dib_bitfields);
+            buffer.write(this->dib_section);
+            buffer.write(this->dib_offset);
         }
 
         void deserialize(utils::buffer_deserializer& buffer)
         {
             buffer.read(this->width);
             buffer.read(this->height);
-            buffer.read_vector(this->pixels);
+            this->pixels.deserialize(buffer);
             buffer.read(this->guest_bits);
             buffer.read(this->guest_stride);
             buffer.read(this->guest_bpp);
             buffer.read(this->guest_top_down);
             buffer.read(this->guest_owns_memory);
+            buffer.read(this->is_dib_section);
+            buffer.read(this->dib_header);
+            buffer.read(this->dib_bitfields);
+            buffer.read(this->dib_section);
+            buffer.read(this->dib_offset);
         }
     };
 
@@ -345,8 +514,16 @@ namespace sogen
         void add_knowndll_section(const std::u16string& name, const section& section, bool is_32bit);
         bool has_knowndll_section(const std::u16string& name, bool is_32bit) const;
 
-        void serialize(utils::buffer_serializer& buffer, const emulator_thread* active_thread) const;
-        void deserialize(utils::buffer_deserializer& buffer, emulator_thread*& active_thread);
+        struct snapshot_surface_spans
+        {
+            size_t bitmap_surfaces_size{};
+            size_t window_surfaces_size{};
+        };
+
+        void serialize(utils::buffer_serializer& buffer, const emulator_thread* active_thread,
+                       snapshot_surface_spans* surface_spans = nullptr) const;
+        void deserialize(utils::buffer_deserializer& buffer, emulator_thread*& active_thread, bool use_snapshot_cache = false);
+        void capture_snapshot_surfaces(const snapshot_surface_spans& spans);
         void prepare_for_state_restore(windows_emulator& win_emu);
         void restore_after_state_restore(windows_emulator& win_emu);
         void restore_windows_after_state_restore(windows_emulator& win_emu);
@@ -699,7 +876,29 @@ namespace sogen
         std::map<uint16_t, atom_entry> atoms{};
         clipboard_state clipboard{};
         accessibility_settings accessibility{};
+
+        struct callproc_key
+        {
+            emulator_pointer window_proc{};
+            uint32_t type{};
+
+            auto operator<=>(const callproc_key&) const = default;
+
+            void serialize(utils::buffer_serializer& buffer) const
+            {
+                buffer.write(this->window_proc);
+                buffer.write(this->type);
+            }
+
+            void deserialize(utils::buffer_deserializer& buffer)
+            {
+                buffer.read(this->window_proc);
+                buffer.read(this->type);
+            }
+        };
+
         utils::insensitive_u16string_map<class_entry> classes{};
+        std::map<callproc_key, uint32_t> callproc_handles{};
 
         apiset_map apiset;
         knowndlls_map knowndlls32_sections;
@@ -750,6 +949,11 @@ namespace sogen
         std::array<uint8_t, 6> uuid_seed{};
         uint64_t next_uuid_time{};
         uint32_t uuid_sequence{};
+
+        bool has_snapshot_surfaces_{false};
+        snapshot_surface_spans snapshot_surface_spans_{};
+        std::map<uint32_t, gdi_bitmap_surface> snapshot_gdi_bitmap_surfaces_{};
+        std::map<uint32_t, gdi_bitmap_surface> snapshot_gdi_window_surfaces_{};
     };
 
     // A change watch keeps a reference of its own to the event it reports through: the handle the guest armed it with

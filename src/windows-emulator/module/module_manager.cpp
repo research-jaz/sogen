@@ -397,6 +397,7 @@ namespace sogen
             const auto image_base = mod.image_base;
             const auto entry = this->modules_.try_emplace(image_base, std::move(mod));
             this->recent_module_count_ = 0;
+            this->snapshot_layout_changed_ = true;
             this->callbacks_->on_module_load(entry.first->second);
             return &entry.first->second;
         }
@@ -610,6 +611,7 @@ namespace sogen
 
                 this->modules_.emplace(module.image_base, std::move(module));
                 this->recent_module_count_ = 0;
+                this->snapshot_layout_changed_ = true;
             }
         }
 
@@ -774,6 +776,43 @@ namespace sogen
             logger, is_static);
     }
 
+    void module_manager::capture_snapshot_runtime_state()
+    {
+        this->snapshot_first_executions_.clear();
+        for (const auto& [base, module] : this->modules_)
+        {
+            auto& first_executions = this->snapshot_first_executions_[base];
+            first_executions.reserve(module.sections.size());
+            for (const auto& section : module.sections)
+            {
+                first_executions.push_back(section.first_execute);
+            }
+        }
+        this->snapshot_layout_changed_ = false;
+    }
+
+    bool module_manager::restore_snapshot_runtime_state()
+    {
+        if (this->snapshot_layout_changed_ || this->modules_.size() != this->snapshot_first_executions_.size())
+        {
+            return false;
+        }
+
+        for (auto& [base, module] : this->modules_)
+        {
+            const auto snapshot = this->snapshot_first_executions_.find(base);
+            if (snapshot == this->snapshot_first_executions_.end() || snapshot->second.size() != module.sections.size())
+            {
+                return false;
+            }
+            for (size_t i = 0; i < module.sections.size(); ++i)
+            {
+                module.sections[i].first_execute = snapshot->second[i];
+            }
+        }
+        return true;
+    }
+
     void module_manager::serialize(utils::buffer_serializer& buffer) const
     {
         buffer.write(this->native_architecture_);
@@ -802,6 +841,7 @@ namespace sogen
         buffer.read_map(this->modules_);
         buffer.read_map(this->modules_load_count);
         this->recent_module_count_ = 0;
+        this->snapshot_layout_changed_ = true;
 
         const auto executable_base = buffer.read<uint64_t>();
         const auto ntdll_base = buffer.read<uint64_t>();
@@ -852,6 +892,7 @@ namespace sogen
 
         this->modules_.erase(mod);
         this->recent_module_count_ = 0;
+        this->snapshot_layout_changed_ = true;
 
         return true;
     }

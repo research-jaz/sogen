@@ -35,6 +35,9 @@ namespace sogen::test
             std::optional<uint64_t> mapped_host_address{};
             void* mapped_host_pointer{};
             std::optional<uint64_t> placement_offset{};
+            std::optional<size_t> fail_map_with_bad_alloc_after{};
+            size_t map_calls{0};
+            std::vector<guest_address_range> active_mapped_ranges{};
 
             void reserve_guest_address_range(const uint64_t address, const size_t size) override
             {
@@ -114,6 +117,12 @@ namespace sogen::test
             void map_memory(const uint64_t address, const size_t size, memory_permission) override
             {
                 this->collide_with_arriving_range(address, size);
+                if (this->fail_map_with_bad_alloc_after && this->map_calls >= *this->fail_map_with_bad_alloc_after)
+                {
+                    throw std::bad_alloc();
+                }
+                ++this->map_calls;
+                this->active_mapped_ranges.push_back({.address = address, .size = size});
             }
 
             bool map_host_memory(const uint64_t address, size_t, void* host_pointer, memory_permission) override
@@ -133,8 +142,10 @@ namespace sogen::test
                 return this->placement_offset ? address + *this->placement_offset : 0;
             }
 
-            void unmap_memory(uint64_t, size_t) override
+            void unmap_memory(const uint64_t address, const size_t size) override
             {
+                std::erase_if(this->active_mapped_ranges,
+                              [&](const guest_address_range& range) { return range.address == address && range.size == size; });
             }
 
             void apply_memory_protection(uint64_t, size_t, memory_permission) override
@@ -579,5 +590,43 @@ namespace sogen::test
             ASSERT_EQ(mm.get_region_kind(base), memory_region_kind::free);
             ASSERT_TRUE(host.claimed_ranges.empty());
         }
+    }
+
+    TEST(HostAllocationTest, AllocateMemoryRollsBackOnOutOfMemory)
+    {
+        fake_host_memory host{};
+        memory_manager mm{host};
+
+        constexpr uint64_t base = 0x50000000;
+        constexpr size_t size = 0x10000;
+        host.fail_map_with_bad_alloc_after = 0;
+
+        EXPECT_FALSE(mm.allocate_memory(base, size, nt_memory_permission{memory_permission::read_write}, false));
+        EXPECT_EQ(mm.get_region_kind(base), memory_region_kind::free);
+        EXPECT_TRUE(host.active_mapped_ranges.empty());
+    }
+
+    TEST(HostAllocationTest, CommitMemoryRollsBackPartialGapsOnOutOfMemory)
+    {
+        fake_host_memory host{};
+        memory_manager mm{host};
+
+        constexpr uint64_t base = 0x60000000;
+        constexpr size_t total_size = 0x3000;
+        ASSERT_TRUE(mm.allocate_memory(base, total_size, nt_memory_permission{memory_permission::read_write}, true));
+        ASSERT_TRUE(mm.commit_memory(base + 0x1000, 0x1000, nt_memory_permission{memory_permission::read_write}));
+        ASSERT_EQ(host.active_mapped_ranges.size(), 1u);
+
+        // Committing [base, base + 0x3000) maps two gaps ([base, +0x1000) and [+0x2000, +0x3000)).
+        // Fail on the second gap and verify the first gap is unmapped and the middle page stays intact.
+        host.fail_map_with_bad_alloc_after = host.map_calls + 1;
+        EXPECT_FALSE(mm.commit_memory(base, total_size, nt_memory_permission{memory_permission::read_write}));
+
+        EXPECT_FALSE(mm.get_region_info(base).is_committed);
+        EXPECT_TRUE(mm.get_region_info(base + 0x1000).is_committed);
+        EXPECT_FALSE(mm.get_region_info(base + 0x2000).is_committed);
+        ASSERT_EQ(host.active_mapped_ranges.size(), 1u);
+        EXPECT_EQ(host.active_mapped_ranges.front().address, base + 0x1000);
+        EXPECT_EQ(host.active_mapped_ranges.front().size, 0x1000u);
     }
 } // namespace sogen::test

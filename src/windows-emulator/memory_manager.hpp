@@ -229,6 +229,38 @@ namespace sogen
             return this->layout_version_.load(std::memory_order_relaxed);
         }
 
+        std::uint64_t get_layout_signature() const;
+
+        struct snapshot_span
+        {
+            uint64_t address{};
+            size_t length{};
+            size_t data_offset{};
+            memory_permission permissions{};
+        };
+
+        bool enable_dirty_page_tracking() override
+        {
+            return this->memory_->enable_dirty_page_tracking();
+        }
+
+        void clear_dirty_pages() override
+        {
+            this->memory_->clear_dirty_pages();
+        }
+
+        void capture_snapshot_layout();
+
+        bool has_snapshot_layout() const
+        {
+            return this->has_snapshot_layout_;
+        }
+
+        bool can_restore_memory_in_place(std::span<const snapshot_span> snapshot_spans) const;
+        void restore_dirty_memory(std::span<const std::byte> snapshot, std::span<const snapshot_span> snapshot_spans);
+        bool restore_snapshot_memory_in_place(std::span<const std::byte> snapshot, std::span<const snapshot_span> snapshot_spans,
+                                              uint64_t expected_layout_signature);
+
         // The highest address the guest can allocate at, which the backend can lower below the end of the user address
         // space. The guest is still told about the whole user address space: V8 refuses to run in one smaller than its
         // 1 TB sandbox, but copes with failing to reserve the sandbox.
@@ -244,7 +276,7 @@ namespace sogen
             this->default_allocation_address_ = address;
         }
 
-        void serialize_memory_state(utils::buffer_serializer& buffer, bool is_snapshot) const;
+        void serialize_memory_state(utils::buffer_serializer& buffer, bool is_snapshot, std::vector<snapshot_span>* spans = nullptr) const;
         void deserialize_memory_state(utils::buffer_deserializer& buffer, bool is_snapshot);
 
         memory_stats compute_memory_stats() const;
@@ -266,6 +298,11 @@ namespace sogen
         bool dep_enabled_{true};
         bool execute_implies_read_{false};
         std::vector<uint64_t> host_reserved_addresses_{};
+        bool has_snapshot_layout_{false};
+        std::uint64_t snapshot_layout_version_{0};
+        std::uint64_t snapshot_default_allocation_address_{0x100000000ULL};
+        bool snapshot_dep_enabled_{true};
+        reserved_region_map snapshot_reserved_regions_{};
 
         void map_mmio(uint64_t address, size_t size, mmio_read_callback read_cb, mmio_write_callback write_cb) final;
         void map_memory(uint64_t address, size_t size, memory_permission permissions) final;

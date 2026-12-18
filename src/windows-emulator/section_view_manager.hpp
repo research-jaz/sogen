@@ -77,7 +77,13 @@ namespace sogen
 
         void serialize(utils::buffer_serializer& buffer, const memory_manager& memory) const;
         void deserialize(utils::buffer_deserializer& buffer);
+        void unmap_all_views(memory_manager& memory);
         void restore_views(memory_manager& memory);
+
+        void capture_snapshot(const memory_manager& memory);
+        bool has_snapshot() const;
+        void prepare_restore_in_place(memory_manager& memory);
+        void finish_restore_in_place(memory_manager& memory);
 
       private:
         struct storage
@@ -114,6 +120,22 @@ namespace sogen
             }
         };
 
+        struct snapshot_block
+        {
+            uint64_t offset{};
+            std::vector<uint8_t> data{};
+        };
+
+        struct snapshot_storage
+        {
+            size_t size{};
+            uint32_t references{};
+            std::optional<file_identity> file{};
+            std::u16string file_name{};
+            file_stamp stamp{};
+            std::vector<snapshot_block> written_blocks{};
+        };
+
         uint64_t next_storage_id_{1};
         std::map<uint64_t, storage> storages_{};
         std::map<file_identity, uint64_t> file_storages_{};
@@ -121,6 +143,16 @@ namespace sogen
         uint64_t kept_bytes_{};
         std::map<uint64_t, view> views_{};
         std::map<uint64_t, std::vector<basic_memory_region<nt_memory_permission>>> restored_protections_{};
+        bool needs_restore_views_{false};
+
+        bool has_snapshot_{false};
+        uint64_t snapshot_next_storage_id_{1};
+        std::map<uint64_t, snapshot_storage> snapshot_storages_{};
+        std::map<file_identity, uint64_t> snapshot_file_storages_{};
+        std::list<uint64_t> snapshot_kept_storages_{};
+        uint64_t snapshot_kept_bytes_{};
+        std::map<uint64_t, view> snapshot_views_{};
+        std::map<uint64_t, std::vector<basic_memory_region<nt_memory_permission>>> snapshot_protections_{};
 
         std::map<uint64_t, view>::const_iterator find_view(uint64_t address) const;
         static void alias_view(memory_manager& memory, uint64_t address, const view& mapped, uint8_t* host_memory,

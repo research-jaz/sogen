@@ -45,6 +45,7 @@ namespace sogen
             cursor,
             dxgk_shared_object,
             composition_surface,
+            callproc,
         };
     };
 
