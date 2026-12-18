@@ -74,8 +74,16 @@ namespace sogen
                 {
                     frame.pending_window_pos_address = m.lParam;
                 }
-                const auto target = m.message == WM_PARENTNOTIFY ? frame.parent_notify_handle : frame.handle;
-                return window_destroy_step{.handle = target, .message = m};
+                if (m.message == WM_PARENTNOTIFY)
+                {
+                    const auto* parent_win = this->proc_.windows.get(frame.parent_notify_handle);
+                    if (!parent_win || parent_win->wnd_proc == 0 || parent_win->thread_id == 0)
+                    {
+                        continue;
+                    }
+                    return window_destroy_step{.handle = frame.parent_notify_handle, .message = m};
+                }
+                return window_destroy_step{.handle = frame.handle, .message = m};
             }
 
             switch (frame.phase)
@@ -302,7 +310,9 @@ namespace sogen
             frame.message_queue.insert(frame.message_queue.begin() + 1, {.message = WM_RENDERALLFORMATS, .wParam = 0, .lParam = 0});
         }
 
-        if (is_direct_target && (win.style & WS_CHILD) != 0 && (win.ex_style & WS_EX_NOPARENTNOTIFY) == 0 && win.parent_handle != 0)
+        const auto* notify_parent_win = win.parent_handle != 0 ? this->proc_.windows.get(win.parent_handle) : nullptr;
+        if (is_direct_target && (win.style & WS_CHILD) != 0 && (win.ex_style & WS_EX_NOPARENTNOTIFY) == 0 && notify_parent_win != nullptr &&
+            notify_parent_win->wnd_proc != 0 && notify_parent_win->thread_id != 0)
         {
             uint64_t child_id{};
             win.guest.access([&](const USER_WINDOW& guest_win) { child_id = guest_win.wID; });
@@ -319,6 +329,16 @@ namespace sogen
 
     void window_destroy_orchestrator::push_frame(const window& win, const bool is_direct_target) const
     {
+        bool already_destroying = false;
+        win.guest.access([&](USER_WINDOW& guest_win) {
+            constexpr uint8_t wnds_indestroy = 0x40;
+            already_destroying = (guest_win.pad_013[0] & wnds_indestroy) != 0;
+            guest_win.pad_013[0] |= wnds_indestroy;
+        });
+        if (already_destroying)
+        {
+            return;
+        }
         this->state_.frames.push_back(this->make_frame(win, is_direct_target));
     }
 

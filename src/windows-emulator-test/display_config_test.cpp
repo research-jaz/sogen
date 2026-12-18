@@ -5,6 +5,7 @@ namespace sogen::syscalls
     NTSTATUS handle_NtUserQueryDisplayConfig(const syscall_context& c, UINT32 flags, emulator_object<UINT32> num_path_array_elements,
                                              emulator_pointer path_array, emulator_object<UINT32> current_topology_id,
                                              emulator_pointer reserved);
+    NTSTATUS handle_NtUserDisplayConfigGetDeviceInfo(const syscall_context& c, emulator_pointer packet);
 }
 
 namespace sogen::test
@@ -153,5 +154,37 @@ namespace sogen::test
 
         this->emu.memory.write_memory(this->count, uint32_t{1});
         EXPECT_EQ(STATUS_INVALID_PARAMETER, this->query(qdc_only_active_paths | 0x80, this->paths));
+    }
+
+    TEST_F(DisplayConfigTest, GetDisplayInfoExPopulatesDisplayAndRenderBlocks)
+    {
+        const auto packet = this->emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        ASSERT_NE(0u, packet);
+
+        EMU_GET_DISPLAY_INFO_EX request{};
+        request.type = static_cast<UINT32>(EMU_DISPLAYCONFIG_DEVICE_INFO_TYPE::GET_DISPLAY_INFO_EX);
+        request.size = sizeof(EMU_GET_DISPLAY_INFO_EX);
+        request.adapterId = {.LowPart = 0x1000, .HighPart = 0};
+        request.sourceId = 0;
+        this->emu.memory.write_memory(packet, request);
+
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtUserDisplayConfigGetDeviceInfo(this->context, packet));
+
+        const auto base = this->emu.memory.read_memory<EMU_GET_DISPLAY_INFO>(packet);
+        EXPECT_EQ(3u, base.DisplayAdapter.Valid);
+        EXPECT_EQ(0x1414u, base.DisplayAdapter.VendorID);
+        EXPECT_EQ(0x008Cu, base.DisplayAdapter.DeviceID);
+        EXPECT_GE(base.DisplayAdapter.WddmVersion, 2000u);
+
+        EXPECT_EQ(3u, base.RenderAdapter.Valid);
+        EXPECT_EQ(0x1414u, base.RenderAdapter.VendorID);
+        EXPECT_EQ(0x008Cu, base.RenderAdapter.DeviceID);
+        EXPECT_GE(base.RenderAdapter.WddmVersion, 2000u);
+
+        const auto ex = this->emu.memory.read_memory<EMU_GET_DISPLAY_INFO_EX>(packet);
+        EXPECT_EQ(0u, ex.FailurePoint);
+        EXPECT_EQ(static_cast<INT32>(this->emu.process.display_width), ex.DisplayWidth);
+        EXPECT_EQ(static_cast<INT32>(this->emu.process.display_height), ex.DisplayHeight);
+        EXPECT_EQ(std::u16string_view{u"\\\\.\\DISPLAY1"}, std::u16string_view{ex.DeviceName});
     }
 }

@@ -824,4 +824,44 @@ namespace sogen::test
         char converted_byte{};
         EXPECT_FALSE(this->emu->memory.try_read_memory(dispatched.lpszName, &converted_byte, 1));
     }
+
+    TEST_F(WindowHookTest, Wow64CbtCreateChainsThroughCallNextHookEx)
+    {
+        this->emu->process.is_wow64_process = true;
+        constexpr uint64_t k_atom = 0xC002;
+        const auto window = this->emu->process.windows.create(this->emu->memory);
+        const auto text_address = this->message_address + 0x400;
+        const auto create_struct_address = this->message_address + 0x500;
+        const auto cbt_address = this->message_address + 0x600;
+        const std::u16string wide_title = u"Ribbon";
+        this->emu->memory.write_memory(text_address, wide_title.c_str(), (wide_title.size() + 1) * sizeof(char16_t));
+
+        EMU_CREATESTRUCT create_struct{};
+        create_struct.lpszName = text_address;
+        create_struct.lpszClass = k_atom;
+        this->emu->memory.write_memory(create_struct_address, &create_struct, sizeof(create_struct));
+        const std::array<uint64_t, 2> cbt_create{create_struct_address, 0};
+        this->emu->memory.write_memory(cbt_address, cbt_create.data(), sizeof(cbt_create));
+
+        const auto thread = this->thread_id(k_current_thread);
+        this->install(k_wh_cbt, k_hook_proc, 0, thread, FALSE);
+        this->install(k_wh_cbt, k_hook_proc + 0x100, 0, thread, FALSE);
+        const auto* const newest = this->thread().newest_hook(k_wh_cbt);
+        ASSERT_NE(nullptr, newest);
+        enter_hook(this->context(), *newest);
+
+        constexpr int k_hcbt_createwnd = 3;
+        ASSERT_TRUE(this->runs_callback([&](const syscall_context& next) {
+            syscalls::handle_NtUserCallNextHookEx(next, k_hcbt_createwnd, window.first.bits, cbt_address, FALSE);
+        }));
+
+        const auto rsp = this->context().x64_cpu().read_stack_pointer();
+        const auto callout = this->emu->memory.read_memory<user_callout_frame>(rsp);
+        const auto dispatched = this->emu->memory.read_memory<EMU_CREATESTRUCT>(callout.buffer + 0x40);
+        EXPECT_EQ(u"Ribbon", read_string<char16_t>(this->emu->memory, dispatched.lpszName));
+        EXPECT_EQ(k_atom, dispatched.lpszClass);
+
+        auto finished = this->complete_hook();
+        syscalls::completion_NtUserCallNextHookEx(finished, k_hcbt_createwnd, window.first.bits, cbt_address, FALSE);
+    }
 }

@@ -3,9 +3,13 @@
 namespace sogen::syscalls
 {
     uint64_t handle_NtGdiCreateRectRgn(const syscall_context& c, LONG x_left, LONG y_top, LONG x_right, LONG y_bottom);
+    uint64_t handle_NtGdiCreateRoundRectRgn(const syscall_context& c, LONG x_left, LONG y_top, LONG x_right, LONG y_bottom,
+                                            LONG ellipse_width, LONG ellipse_height);
     int32_t handle_NtGdiCombineRgn(const syscall_context& c, handle destination, handle first_source, handle second_source, int32_t mode);
     BOOL handle_NtGdiEqualRgn(const syscall_context& c, handle first_region, handle second_region);
+    int32_t handle_NtGdiOffsetRgn(const syscall_context& c, handle region, LONG x_offset, LONG y_offset);
     uint32_t handle_NtGdiGetRegionData(const syscall_context& c, handle hrgn, ULONG buffer_size, emulator_pointer region_data);
+    int32_t handle_NtGdiGetRgnBox(const syscall_context& c, handle region, emulator_object<RECT> rect);
     uint32_t handle_NtGdiDeleteObjectApp(const syscall_context& c, uint32_t handle_value);
 }
 
@@ -177,6 +181,35 @@ namespace sogen::test
     {
         this->expect_region(this->create(30, 40, 10, 20), SIMPLEREGION, {10, 20, 30, 40}, {{10, 20, 30, 40}});
         this->expect_region(this->create(5, 5, 5, 9), NULLREGION, {}, {});
+    }
+
+    TEST_F(GdiRegionTest, CreateRoundRectRgnUsesExclusiveBottomRightBounds)
+    {
+        const auto normal = make_handle(syscalls::handle_NtGdiCreateRoundRectRgn(this->context(), 10, 20, 31, 41, 6, 6));
+        ASSERT_NE(0u, normal.bits);
+        this->expect_region(normal, SIMPLEREGION, {10, 20, 30, 40}, {{10, 20, 30, 40}});
+
+        const auto reversed = make_handle(syscalls::handle_NtGdiCreateRoundRectRgn(this->context(), 31, 41, 10, 20, 4, 4));
+        ASSERT_NE(0u, reversed.bits);
+        this->expect_region(reversed, SIMPLEREGION, {10, 20, 30, 40}, {{10, 20, 30, 40}});
+
+        const auto empty = make_handle(syscalls::handle_NtGdiCreateRoundRectRgn(this->context(), 5, 5, 6, 10, 2, 2));
+        ASSERT_NE(0u, empty.bits);
+        this->expect_region(empty, NULLREGION, {}, {});
+    }
+
+    TEST_F(GdiRegionTest, GetRgnBoxReturnsBoundsAndComplexity)
+    {
+        const auto simple = this->create(20, 10, 5, 2);
+        EXPECT_EQ(SIMPLEREGION, syscalls::handle_NtGdiGetRgnBox(this->context(), simple, {this->emu.memory, this->storage}));
+        EXPECT_EQ((box{5, 2, 20, 10}), to_box(this->emu.memory.read_memory<RECT>(this->storage)));
+
+        const auto left = this->create(0, 0, 2, 2);
+        const auto right = this->create(4, 4, 6, 6);
+        const auto complex = this->create(0, 0, 0, 0);
+        ASSERT_EQ(COMPLEXREGION, this->combine(complex, left, right, RGN_OR));
+        EXPECT_EQ(COMPLEXREGION, syscalls::handle_NtGdiGetRgnBox(this->context(), complex, {this->emu.memory, this->storage}));
+        EXPECT_EQ((box{0, 0, 6, 6}), to_box(this->emu.memory.read_memory<RECT>(this->storage)));
     }
 
     TEST_F(GdiRegionTest, RectangleWrittenToTheAttributeByUserModeIsUsed)
@@ -364,5 +397,30 @@ namespace sogen::test
                 }
             }
         }
+    }
+
+    TEST_F(GdiRegionTest, OffsetRgnTranslatesRegionsAndRejectsOverflow)
+    {
+        const auto empty = this->create(0, 0, 0, 0);
+        EXPECT_EQ(NULLREGION, syscalls::handle_NtGdiOffsetRgn(this->context(), empty, 10, -20));
+        EXPECT_EQ(static_cast<ULONG>(NULLREGION), this->complexity(empty));
+
+        const auto simple = this->create(10, 20, 30, 50);
+        EXPECT_EQ(SIMPLEREGION, syscalls::handle_NtGdiOffsetRgn(this->context(), simple, -5, 15));
+        EXPECT_EQ((box{5, 35, 25, 65}), this->bounds(simple));
+
+        const auto complex = this->create(0, 0, 10, 10);
+        ASSERT_EQ(COMPLEXREGION, this->combine(complex, complex, this->create(20, 20, 30, 30), RGN_OR));
+        EXPECT_EQ(COMPLEXREGION, syscalls::handle_NtGdiOffsetRgn(this->context(), complex, 3, -4));
+        EXPECT_EQ((box_list{{3, -4, 13, 6}, {23, 16, 33, 26}}), this->rects(complex));
+
+        const auto max_val = std::numeric_limits<LONG>::max();
+        const auto edge = this->create(max_val - 5, 0, max_val, 10);
+        EXPECT_EQ(RGN_ERROR, syscalls::handle_NtGdiOffsetRgn(this->context(), edge, 1, 0));
+        EXPECT_EQ((box{max_val - 5, 0, max_val, 10}), this->bounds(edge));
+
+        this->reset_last_error();
+        EXPECT_EQ(RGN_ERROR, syscalls::handle_NtGdiOffsetRgn(this->context(), make_handle(0), 1, 1));
+        EXPECT_EQ(k_error_invalid_handle, this->last_error());
     }
 }

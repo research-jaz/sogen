@@ -3,6 +3,7 @@
 namespace sogen::syscalls
 {
     uint64_t handle_NtGdiCreateCompatibleDC(const syscall_context& c, hdc dc);
+    NTSTATUS handle_NtGdiGetEntry(const syscall_context& c, uint32_t handle_value, emulator_pointer entry_ptr);
 }
 
 namespace sogen::test
@@ -41,5 +42,30 @@ namespace sogen::test
             uint64_t font{};
             EXPECT_TRUE(emu.memory.try_read_memory(user_pointer + 0x128, &font, sizeof(font)));
         }
+    }
+
+    TEST(GdiHandleEntryTest, Wow64GetEntryReturnsTheNativeEntryLayout)
+    {
+        auto emu = create_sample_emulator();
+        emu.setup_process_if_necessary();
+        emu.version.set_windows_build_number(19045);
+        emu.process.is_wow64_process = true;
+        const syscall_context context{
+            .win_emu = emu,
+            .emu = emu.vcpu(0).cpu,
+            .vcpu = emu.vcpu(0),
+            .proc = emu.process,
+        };
+
+        const auto dc = static_cast<uint32_t>(syscalls::handle_NtGdiCreateCompatibleDC(context, {}));
+        ASSERT_NE(0u, dc);
+        const auto output = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiGetEntry(context, dc, output));
+        const auto entry = emu.memory.read_memory<GDI_HANDLE_ENTRY64>(output);
+        EXPECT_EQ(dc >> 16, entry.Unique);
+        EXPECT_NE(0u, entry.UserPointer);
+        EXPECT_EQ(entry.Object, entry.UserPointer);
+        EXPECT_NE(0u, emu.memory.read_memory<uint32_t>(entry.Object + 0x128));
     }
 }

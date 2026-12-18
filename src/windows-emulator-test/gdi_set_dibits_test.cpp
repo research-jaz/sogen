@@ -12,6 +12,11 @@ namespace sogen::syscalls
                                               uint32_t transform_coordinates, uint64_t color_transform);
     COLORREF handle_NtGdiSetPixel(const syscall_context& c, hdc dc, int x, int y, COLORREF color);
     COLORREF handle_NtGdiGetPixel(const syscall_context& c, hdc dc, int x, int y);
+    uint64_t handle_NtGdiCreateDIBSection(const syscall_context& c, hdc dc, uint64_t section_app, uint32_t offset, emulator_pointer info,
+                                          uint32_t usage, uint32_t header_size, uint32_t flags, uint64_t color_space,
+                                          emulator_object<emulator_pointer> bits);
+    uint32_t handle_NtGdiExtGetObjectW(const syscall_context& c, uint32_t handle_value, uint32_t size, emulator_pointer buffer);
+    uint32_t handle_NtGdiGetDeviceCapsAll(const syscall_context& c, hdc dc, emulator_pointer caps);
 }
 
 namespace sogen::test
@@ -19,6 +24,7 @@ namespace sogen::test
     namespace
     {
         constexpr int k_canvas_width = 8;
+        constexpr int k_canvas_height = 3;
         constexpr COLORREF k_background = 0x777777;
         constexpr std::array<uint32_t, 4> k_dib_row = {0x00112233, 0x00445566, 0x00778899, 0x00AABBCC};
 
@@ -36,12 +42,15 @@ namespace sogen::test
 
                 this->dc = static_cast<hdc>(syscalls::handle_NtGdiCreateCompatibleDC(this->context(), 0));
                 ASSERT_NE(0u, this->dc);
-                const auto bitmap = syscalls::handle_NtGdiCreateBitmap(this->context(), k_canvas_width, 1, 1, 32, 0);
+                const auto bitmap = syscalls::handle_NtGdiCreateBitmap(this->context(), k_canvas_width, k_canvas_height, 1, 32, 0);
                 ASSERT_NE(0u, bitmap);
                 syscalls::handle_NtGdiSelectBitmap(this->context(), this->dc, make_handle(bitmap));
-                for (int x = 0; x < k_canvas_width; ++x)
+                for (int y = 0; y < k_canvas_height; ++y)
                 {
-                    syscalls::handle_NtGdiSetPixel(this->context(), this->dc, x, 0, k_background);
+                    for (int x = 0; x < k_canvas_width; ++x)
+                    {
+                        syscalls::handle_NtGdiSetPixel(this->context(), this->dc, x, y, k_background);
+                    }
                 }
 
                 this->info = this->emu.memory.allocate_memory(0x1000, memory_permission::read_write);
@@ -74,9 +83,9 @@ namespace sogen::test
                                                                        this->bits, this->info, 0, sizeof(k_dib_row), 0, 0, 0);
             }
 
-            COLORREF pixel(const int x)
+            COLORREF pixel(const int x, const int y = 0)
             {
-                return syscalls::handle_NtGdiGetPixel(this->context(), this->dc, x, 0);
+                return syscalls::handle_NtGdiGetPixel(this->context(), this->dc, x, y);
             }
 
             windows_emulator emu = create_sample_emulator();
@@ -110,5 +119,56 @@ namespace sogen::test
         {
             EXPECT_EQ(k_background, this->pixel(x)) << "column " << x;
         }
+    }
+
+    TEST_F(GdiSetDIBitsTest, DeviceCapsReportDisplayColorDepth)
+    {
+        const auto caps = this->emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        ASSERT_EQ(1u, syscalls::handle_NtGdiGetDeviceCapsAll(this->context(), this->dc, caps));
+
+        EXPECT_EQ(32u, this->emu.memory.read_memory<uint32_t>(caps + 8 * sizeof(uint32_t)));
+        EXPECT_EQ(1u, this->emu.memory.read_memory<uint32_t>(caps + 9 * sizeof(uint32_t)));
+    }
+
+    TEST_F(GdiSetDIBitsTest, SetDIBitsUpdatesTheSpecifiedBitmap)
+    {
+        const auto bitmap = syscalls::handle_NtGdiCreateBitmap(this->context(), static_cast<uint32_t>(k_dib_row.size()), 1, 1, 32, 0);
+        ASSERT_NE(0u, bitmap);
+
+        EXPECT_EQ(1, syscalls::handle_NtGdiSetDIBitsToDeviceInternal(this->context(), 0, 0, 0, 0, 0, 0, 0, 0, 1, this->bits, this->info, 0,
+                                                                     sizeof(k_dib_row), 0, 0, bitmap));
+        syscalls::handle_NtGdiSelectBitmap(this->context(), this->dc, make_handle(bitmap));
+
+        for (size_t x = 0; x < k_dib_row.size(); ++x)
+        {
+            EXPECT_EQ(dib_pixel_as_colorref(k_dib_row[x]), this->pixel(static_cast<int>(x)));
+        }
+    }
+
+    TEST_F(GdiSetDIBitsTest, NativeGetObjectUsesTheDibSectionLayout)
+    {
+        constexpr uint64_t section = 0x1234567887654321;
+        constexpr uint32_t section_offset = 0x200;
+        constexpr uint32_t dibsection_size = 0x68;
+        const auto output = this->info + 0x200;
+        const auto bits_output = this->info + 0x300;
+
+        const auto bitmap = syscalls::handle_NtGdiCreateDIBSection(this->context(), this->dc, section, section_offset, this->info, 0,
+                                                                   sizeof(EMU_BITMAPINFOHEADER), 0, 0,
+                                                                   emulator_object<emulator_pointer>{this->emu.memory, bits_output});
+        ASSERT_NE(bitmap, 0u);
+
+        EXPECT_EQ(dibsection_size,
+                  syscalls::handle_NtGdiExtGetObjectW(this->context(), static_cast<uint32_t>(bitmap), dibsection_size, output));
+        EXPECT_EQ(this->emu.memory.read_memory<uint64_t>(bits_output), this->emu.memory.read_memory<uint64_t>(output + 0x18));
+        EXPECT_EQ(sizeof(EMU_BITMAPINFOHEADER), this->emu.memory.read_memory<uint32_t>(output + 0x20));
+        EXPECT_EQ(section, this->emu.memory.read_memory<uint64_t>(output + 0x58));
+        EXPECT_EQ(section_offset, this->emu.memory.read_memory<uint32_t>(output + 0x60));
+
+        const auto compatible_bitmap =
+            syscalls::handle_NtGdiCreateBitmap(this->context(), static_cast<uint32_t>(k_dib_row.size()), 1, 1, 32, 0);
+        ASSERT_NE(compatible_bitmap, 0u);
+        EXPECT_EQ(0x20u,
+                  syscalls::handle_NtGdiExtGetObjectW(this->context(), static_cast<uint32_t>(compatible_bitmap), dibsection_size, output));
     }
 }

@@ -83,6 +83,11 @@ namespace sogen
         constexpr size_t k_sm_cxvscroll_index = 2;
         constexpr size_t k_sm_cxmintrack_index = 34;
         constexpr size_t k_sm_cymintrack_index = 35;
+        constexpr DWORD k_fnid_callwindowproc = 0x2B4;
+        constexpr uint32_t k_cpd_ansi_to_unicode = 0x0001u;
+        constexpr uint32_t k_cpd_unicode_to_ansi = 0x0002u;
+        constexpr uint32_t k_cpd_class = 0x0010u;
+        constexpr uint32_t k_cpd_wnd = 0x0020u;
 
         struct send_message_callback_info
         {
@@ -1686,9 +1691,10 @@ namespace sogen
 
         template <typename T>
         void dispatch_window_message(const syscall_context& c, callback_id id, T&& state, const window& win, uint32_t message,
-                                     uint64_t w_param = 0, uint64_t l_param = 0)
+                                     uint64_t w_param = 0, uint64_t l_param = 0, const emulator_pointer proc_override = 0)
         {
             set_thread_window_context(c, win.handle, win.guest.value());
+            const auto target_proc = proc_override != 0 ? proc_override : win.wnd_proc;
 
             switch (message)
             {
@@ -1699,7 +1705,7 @@ namespace sogen
                 args.msg = message;
                 args.wParam = w_param;
                 args.lParam = l_param;
-                args.xParam = win.wnd_proc;
+                args.xParam = target_proc;
                 args.xpfnProc = c.proc.dispatch_client_message;
                 if (l_param != 0)
                 {
@@ -1715,7 +1721,7 @@ namespace sogen
                 args.pwnd = win.guest.value();
                 args.msg = message;
                 args.wParam = w_param;
-                args.xParam = win.wnd_proc;
+                args.xParam = target_proc;
                 args.xpfnProc = c.proc.dispatch_client_message;
                 if (l_param != 0)
                 {
@@ -1732,7 +1738,7 @@ namespace sogen
                 args.pwnd = win.guest.value();
                 args.msg = message;
                 args.wParam = w_param;
-                args.xParam = win.wnd_proc;
+                args.xParam = target_proc;
                 args.xpfnProc = c.proc.dispatch_client_message;
                 if (l_param != 0)
                 {
@@ -1772,7 +1778,7 @@ namespace sogen
                 args.pwnd = win.guest.value();
                 args.msg = message;
                 args.wParam = w_param;
-                args.xParam = win.wnd_proc;
+                args.xParam = target_proc;
                 args.xpfnProc = c.proc.dispatch_client_message;
                 if (l_param != 0)
                 {
@@ -1800,7 +1806,7 @@ namespace sogen
                 args.msg = message;
                 args.wParam = w_param;
                 args.lParam = l_param;
-                args.xParam = win.wnd_proc;
+                args.xParam = target_proc;
                 args.xpfnProc = c.proc.dispatch_client_message;
 
                 dispatch_user_callback(c, id, k_fn_nc_destroy_callback_id, std::forward<T>(state), args);
@@ -1813,7 +1819,7 @@ namespace sogen
                 args.msg = message;
                 args.wParam = w_param;
                 args.lParam = l_param;
-                args.xParam = win.wnd_proc;
+                args.xParam = target_proc;
                 args.xpfnProc = c.proc.dispatch_client_message;
 
                 dispatch_user_callback(c, id, k_fn_dword_callback_id, std::forward<T>(state), args);
@@ -2199,12 +2205,30 @@ namespace sogen
 
         std::u16string resolve_atom_name(const syscall_context& c, const uint16_t atom)
         {
+            if (atom == builtin_dialog_class_atom)
+            {
+                return std::u16string{builtin_dialog_class_name};
+            }
+
             if (const auto builtin = resolve_builtin_class_atom(c, atom); !builtin.empty())
             {
                 return std::u16string{builtin};
             }
 
-            return c.proc.get_atom_name(atom).value_or(u"");
+            if (const auto name = c.proc.get_atom_name(atom))
+            {
+                return *name;
+            }
+
+            for (const auto& [name, entry] : c.proc.classes)
+            {
+                if (entry.atom == atom)
+                {
+                    return name;
+                }
+            }
+
+            return {};
         }
 
         std::u16string read_unicode_string_or_atom(const syscall_context& c,
@@ -2219,6 +2243,12 @@ namespace sogen
             if (uc_string.value() <= std::numeric_limits<uint16_t>::max())
             {
                 return resolve_atom_name(c, static_cast<uint16_t>(uc_string.value()));
+            }
+
+            if (const auto str = uc_string.read(index);
+                str.Length == 0 && str.Buffer != 0 && str.Buffer <= std::numeric_limits<uint16_t>::max())
+            {
+                return resolve_atom_name(c, static_cast<uint16_t>(str.Buffer));
             }
 
             return read_unicode_string(c.emu, uc_string, index);
@@ -2302,6 +2332,12 @@ namespace sogen
             if (str_obj.value() <= std::numeric_limits<uint16_t>::max())
             {
                 return resolve_atom_name(c, static_cast<uint16_t>(str_obj.value()));
+            }
+
+            if (const auto str = str_obj.read(index);
+                str.Length == 0 && str.Buffer != 0 && str.Buffer <= std::numeric_limits<uint16_t>::max())
+            {
+                return resolve_atom_name(c, static_cast<uint16_t>(str.Buffer));
             }
 
             return read_large_string(str_obj, index);
@@ -2511,29 +2547,24 @@ namespace sogen
             if (item_text)
             {
                 const auto str = item_text.try_read();
-                if (str && str->Buffer != 0 && str->Length != 0)
+                if (!str || str->Buffer == 0 || str->Length == 0)
                 {
-                    std::u16string result(str->Length / sizeof(char16_t), u'\0');
-                    if (c.win_emu.memory.try_read_memory(str->Buffer, result.data(), str->Length))
-                    {
-                        return result;
-                    }
+                    return {};
                 }
-            }
-
-            if (mi.dwTypeData != 0 && mi.cch != 0)
-            {
-                std::u16string result(mi.cch, u'\0');
-                const auto bytes = result.size() * sizeof(char16_t);
-                if (c.win_emu.memory.try_read_memory(mi.dwTypeData, result.data(), bytes))
+                std::u16string result(str->Length / sizeof(char16_t), u'\0');
+                if (c.win_emu.memory.try_read_memory(str->Buffer, result.data(), str->Length))
                 {
-                    const auto terminator = result.find(u'\0');
-                    if (terminator != std::u16string::npos)
-                    {
-                        result.resize(terminator);
-                    }
                     return result;
                 }
+                return {};
+            }
+
+            if (mi.dwTypeData != 0)
+            {
+                // Win32 InsertMenuItem/SetMenuItemInfo ignores MENUITEMINFO::cch on input; callers often
+                // leave cch uninitialized, so read dwTypeData as a NUL-terminated string rather than
+                // allocating mi.cch characters.
+                return read_string<char16_t>(c.win_emu.memory, mi.dwTypeData, 4096);
             }
 
             return {};
@@ -4636,6 +4667,53 @@ namespace sogen
             return c.proc.desktops.erase(desktop_handle) ? TRUE : FALSE;
         }
 
+        bool is_callproc_handle(const uint64_t value)
+        {
+            const auto upper = value >> 32;
+            return (upper == 0 || upper == 0xFFFFFFFFULL) && ((value & 0xFFFF0000ULL) == 0xFFFF0000ULL);
+        }
+
+        std::optional<USER_CALLPROC> resolve_callproc_handle(const syscall_context& c, const uint64_t value)
+        {
+            if (!is_callproc_handle(value))
+            {
+                return std::nullopt;
+            }
+
+            const auto slot = static_cast<uint32_t>(value & 0xFFFFu);
+            if (slot == 0 || slot >= user_handle_table::MAX_HANDLES)
+            {
+                return std::nullopt;
+            }
+
+            const auto entry = c.proc.user_handles.get_handle_table().read(slot);
+            if (entry.bType != TYPE_CALLPROC || entry.pHead == 0)
+            {
+                return std::nullopt;
+            }
+
+            USER_CALLPROC object{};
+            if (!c.win_emu.memory.try_read_memory(entry.pHead, &object, sizeof(object)))
+            {
+                return std::nullopt;
+            }
+
+            return object;
+        }
+
+        bool callproc_is_unicode(const uint32_t type, const bool fallback_unicode)
+        {
+            if ((type & k_cpd_ansi_to_unicode) != 0)
+            {
+                return true;
+            }
+            if ((type & k_cpd_unicode_to_ansi) != 0)
+            {
+                return false;
+            }
+            return fallback_unicode;
+        }
+
         uint16_t handle_NtUserRegisterClassExWOW(const syscall_context& c, const emulator_object<EMU_WNDCLASSEX> wnd_class_ex,
                                                  const emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> class_name,
                                                  const emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> class_version,
@@ -4663,8 +4741,12 @@ namespace sogen
                 return 0;
             }
 
-            const auto class_name_str = read_unicode_string(c.emu, class_name);
-            const auto class_version_str = class_version ? read_unicode_string(c.emu, class_version) : std::u16string{};
+            const auto read_class_name_or_atom = [&](const emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> value) {
+                const auto parsed = read_class_argument(c, value);
+                return parsed.atom ? make_atom_class_name(*parsed.atom) : parsed.name;
+            };
+            const auto class_name_str = read_class_name_or_atom(class_name);
+            const auto class_version_str = class_version ? read_class_name_or_atom(class_version) : std::u16string{};
             const auto& class_key = class_version_str.empty() ? class_name_str : class_version_str;
             const auto existing = c.proc.classes.find(class_key);
             const auto replaces_synthesised = existing != c.proc.classes.end() && existing->second.synthesised;
@@ -4709,8 +4791,24 @@ namespace sogen
             }
 
             const auto menu_name = class_menu_name.read();
-            const auto entry =
-                process_context::class_entry{cls_ptr, wnd_class, menu_name, index, class_name_str, (flags & CSF_ANSIPROC) != 0};
+            auto registered_class = wnd_class;
+            auto effective_flags = flags;
+            if (const auto callproc = resolve_callproc_handle(c, registered_class.lpfnWndProc))
+            {
+                registered_class.lpfnWndProc = callproc->window_proc;
+                const bool target_unicode = callproc_is_unicode(callproc->type, (flags & CSF_ANSIPROC) == 0);
+                if (target_unicode)
+                {
+                    effective_flags &= ~static_cast<DWORD>(CSF_ANSIPROC);
+                }
+                else
+                {
+                    effective_flags |= CSF_ANSIPROC;
+                }
+            }
+
+            const auto entry = process_context::class_entry{cls_ptr, registered_class, menu_name,
+                                                            index,   class_name_str,   (effective_flags & CSF_ANSIPROC) != 0};
             publish_class_to_guest(c.win_emu.memory, entry);
 
             // win32kfull takes the menu name from pusMenuName, not from the WNDCLASSEX, and marks only a non-empty string,
@@ -4724,7 +4822,7 @@ namespace sogen
             emulator_object<USER_CLASS>{c.win_emu.memory, cls_ptr}.access([&](USER_CLASS& cls) {
                 cls.fnid = static_cast<uint16_t>(function_id);
                 // RegisterClassExWOW passes the CSF_* flags user32 computed; CSF_ANSIPROC marks an ANSI class procedure.
-                cls.CSF_flags = static_cast<uint16_t>(flags);
+                cls.CSF_flags = static_cast<uint16_t>(effective_flags);
                 cls.lpszMenuName = has_menu_string ? ~0ull : 0;
             });
 
@@ -4769,6 +4867,24 @@ namespace sogen
             return TRUE;
         }
 
+        uint32_t get_or_create_callproc_handle(const syscall_context& c, const emulator_pointer window_proc, const uint32_t type)
+        {
+            const process_context::callproc_key key{window_proc, type};
+            if (const auto existing = c.proc.callproc_handles.find(key); existing != c.proc.callproc_handles.end())
+            {
+                return existing->second;
+            }
+
+            auto [handle, callproc] = c.proc.user_handles.allocate_object<USER_CALLPROC>(handle_types::callproc);
+            callproc.access([&](USER_CALLPROC& object) {
+                object.window_proc = window_proc;
+                object.type = type;
+            });
+            const auto encoded = static_cast<uint32_t>(0xFFFF0000u | (handle.bits & 0xFFFFu));
+            c.proc.callproc_handles.emplace(key, encoded);
+            return encoded;
+        }
+
         uint16_t handle_NtUserGetClassInfoEx(const syscall_context& c, const hinstance /*instance*/,
                                              const emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> class_name,
                                              const emulator_object<EMU_WNDCLASSEX> wnd_class_ex, const emulator_pointer menu_name,
@@ -4792,6 +4908,14 @@ namespace sogen
             if (wnd_class_ex)
             {
                 auto result = entry->wnd_class;
+                const bool class_unicode =
+                    is_builtin_window_class_name(normalize_builtin_window_class_name(entry->name)) || !entry->ansi_proc;
+                const bool caller_unicode = ansi == FALSE;
+                if (result.lpfnWndProc != 0 && caller_unicode != class_unicode)
+                {
+                    const auto cpd_flags = k_cpd_class | (caller_unicode ? k_cpd_unicode_to_ansi : k_cpd_ansi_to_unicode);
+                    result.lpfnWndProc = get_or_create_callproc_handle(c, result.lpfnWndProc, cpd_flags);
+                }
                 result.lpszClassName = 0;
                 result.lpszMenuName = 0;
                 wnd_class_ex.write(result);
@@ -5184,7 +5308,7 @@ namespace sogen
                                            const lparam l_param, const bool caller_ansi)
         {
             const auto* win = c.proc.windows.get(w_param);
-            if (!win || c.proc.is_wow64_process)
+            if (!win)
             {
                 return false;
             }
@@ -5533,6 +5657,13 @@ namespace sogen
                 {
                     guest_win.spmenu = menu;
                 }
+                else if (menu != 0)
+                {
+                    if (const auto* menu_obj = c.proc.menus.get(menu))
+                    {
+                        guest_win.spmenu = menu_obj->guest.value();
+                    }
+                }
                 guest_win.windowBand = 1; // ZBID_DESKTOP
                 guest_win.dpiContext = USER_DEFAULT_WINDOW_DPI_CONTEXT;
                 // user32's window procedures set the FNID themselves and refuse a window that carries another one, e.g. the
@@ -5709,7 +5840,9 @@ namespace sogen
                 {.message = WM_NCCALCSIZE, .wParam = 0, .lParam = state.window_rect_alloc.address()},
                 {.message = WM_NCCREATE, .wParam = 0, .lParam = state.create_struct_alloc.address()},
             };
-            const bool notify_parent = has_child_parent && (ex_style & WS_EX_NOPARENTNOTIFY) == 0;
+            const auto* notify_parent_win = has_child_parent ? c.proc.windows.get(state.parent_handle) : nullptr;
+            const bool notify_parent = notify_parent_win != nullptr && notify_parent_win->wnd_proc != 0 &&
+                                       notify_parent_win->thread_id != 0 && (ex_style & WS_EX_NOPARENTNOTIFY) == 0;
             const auto parent_notify_wparam = static_cast<uint64_t>(WM_CREATE) | (static_cast<uint64_t>(menu & 0xFFFF) << 16);
             if (!has_child_parent || has_min_track_size(win))
             {
@@ -5833,20 +5966,21 @@ namespace sogen
                 show_orchestrator.window_position_completed(activation_position);
             }
 
-            if (!s.message_queue.empty())
+            while (!s.message_queue.empty())
             {
                 const auto& next = s.message_queue.back();
                 if (next.message == WM_PARENTNOTIFY)
                 {
                     const auto* parent_win = c.proc.windows.get(s.parent_handle);
-                    if (parent_win)
+                    if (parent_win && parent_win->wnd_proc != 0 && parent_win->thread_id != 0)
                     {
                         dispatch_next_message(c, callback_id::NtUserCreateWindowEx, std::move(s), *parent_win, s.message_queue);
                         return {};
                     }
                     s.message_queue.pop_back();
+                    continue;
                 }
-                else if (next.message == WM_WINDOWPOSCHANGING)
+                if (next.message == WM_WINDOWPOSCHANGING)
                 {
                     s.show_data.pending_window_pos_address = next.lParam;
                 }
@@ -5890,6 +6024,16 @@ namespace sogen
             if (win->thread_id != c.vcpu.active_thread->id)
             {
                 return FALSE;
+            }
+
+            bool already_destroying = false;
+            win->guest.access([&](const USER_WINDOW& guest_win) {
+                constexpr uint8_t wnds_indestroy = 0x40;
+                already_destroying = (guest_win.pad_013[0] & wnds_indestroy) != 0;
+            });
+            if (already_destroying)
+            {
+                return TRUE;
             }
 
             window_destroy_state state{};
@@ -6054,10 +6198,11 @@ namespace sogen
         }
 
         uint64_t prepare_message_text(const syscall_context& c, window& win, const UINT msg, const uint64_t w_param, const uint64_t l_param,
-                                      const BOOL ansi)
+                                      const BOOL ansi, const std::optional<bool> target_unicode_override = std::nullopt)
         {
             uint64_t scratch_text = 0;
             const bool caller_unicode = ansi == FALSE;
+            const bool target_unicode = target_unicode_override.value_or(win.unicode_proc);
 
             if (msg == WM_SETTEXT)
             {
@@ -6075,11 +6220,11 @@ namespace sogen
                 }
 
                 // Deliver the text in the target proc's encoding (caller's is `ansi`, proc's is
-                // unicode_proc): when they differ, re-encode into a scratch guest buffer so a wide proc
+                // target_unicode): when they differ, re-encode into a scratch guest buffer so a wide proc
                 // never reads ANSI as UTF-16. Freed after the window procedure returns.
-                if (l_param != 0 && caller_unicode != win.unicode_proc)
+                if (l_param != 0 && caller_unicode != target_unicode)
                 {
-                    if (win.unicode_proc)
+                    if (target_unicode)
                     {
                         const auto wide = cp1252_to_u16(read_string<char>(c.win_emu.memory, l_param));
                         const auto bytes = (wide.size() + 1) * sizeof(char16_t);
@@ -6097,9 +6242,9 @@ namespace sogen
                     }
                 }
             }
-            else if (msg == WM_GETTEXT && l_param != 0 && w_param != 0 && caller_unicode != win.unicode_proc)
+            else if (msg == WM_GETTEXT && l_param != 0 && w_param != 0 && caller_unicode != target_unicode)
             {
-                const auto proc_char_size = win.unicode_proc ? sizeof(char16_t) : sizeof(char);
+                const auto proc_char_size = target_unicode ? sizeof(char16_t) : sizeof(char);
                 const auto bytes = (w_param + 1) * proc_char_size;
                 scratch_text = c.win_emu.memory.allocate_memory(static_cast<size_t>(page_align_up(bytes)), memory_permission::read_write);
             }
@@ -6253,6 +6398,25 @@ namespace sogen
 
                 const auto result = handle_default_window_proc_message(c, *win, msg, w_param, l_param, ansi);
                 return write_message_call_result(c, result_info, result) ? TRUE : FALSE;
+            }
+
+            if (type == k_fnid_callwindowproc)
+            {
+                const auto callproc = resolve_callproc_handle(c, result_info);
+                if (!callproc || callproc->window_proc == 0)
+                {
+                    return 0;
+                }
+
+                const bool target_unicode = callproc_is_unicode(callproc->type, win->unicode_proc);
+                const auto scratch_text = prepare_message_text(c, *win, msg, w_param, l_param, ansi, target_unicode);
+                message_call_state state{};
+                state.window = hwnd;
+                state.message = msg;
+                state.scratch_text = scratch_text;
+                dispatch_window_message(c, callback_id::NtUserMessageCall, std::move(state), *win, msg, w_param,
+                                        scratch_text != 0 ? scratch_text : l_param, callproc->window_proc);
+                return {};
             }
 
             if (win->wnd_proc == 0)
@@ -6574,7 +6738,7 @@ namespace sogen
                 message_call_state state{};
                 state.window = m.window;
                 state.message = m.message;
-                dispatch_user_callback(c, callback_id::NtUserMessageCall, k_fn_dword_callback_id, args);
+                dispatch_user_callback(c, callback_id::NtUserDispatchMessage, k_fn_dword_callback_id, std::move(state), args);
                 return {};
             }
 
@@ -6586,8 +6750,13 @@ namespace sogen
             message_call_state state{};
             state.window = m.window;
             state.message = m.message;
-            dispatch_window_message(c, callback_id::NtUserMessageCall, std::move(state), *win, m.message, m.wParam, m.lParam);
+            dispatch_window_message(c, callback_id::NtUserDispatchMessage, std::move(state), *win, m.message, m.wParam, m.lParam);
             return {};
+        }
+
+        uint64_t completion_NtUserDispatchMessage(const syscall_context& c, const emulator_object<msg> /*message*/)
+        {
+            return c.get_callback_result<uint64_t>();
         }
 
         BOOL handle_NtUserTranslateMessage(const syscall_context& /*c*/, const emulator_object<msg> /*message*/, const UINT /*flags*/)
@@ -6772,6 +6941,40 @@ namespace sogen
             if (rect)
             {
                 update_rect = rect.read();
+            }
+
+            invalidate_window(c, *win, update_rect, erase != FALSE);
+            return TRUE;
+        }
+
+        BOOL handle_NtUserInvalidateRgn(const syscall_context& c, const hwnd hwnd, const handle region, const BOOL erase)
+        {
+            auto* win = c.proc.windows.get(hwnd);
+            if (!win)
+            {
+                return FALSE;
+            }
+
+            std::optional<RECT> update_rect{};
+            if (region.bits != 0)
+            {
+                if (const auto it = c.proc.gdi_regions.find(static_cast<uint32_t>(region.bits)); it != c.proc.gdi_regions.end())
+                {
+                    if (it->second.empty())
+                    {
+                        return TRUE;
+                    }
+
+                    RECT bounds = it->second.front();
+                    for (size_t i = 1; i < it->second.size(); ++i)
+                    {
+                        bounds.left = std::min(bounds.left, it->second[i].left);
+                        bounds.top = std::min(bounds.top, it->second[i].top);
+                        bounds.right = std::max(bounds.right, it->second[i].right);
+                        bounds.bottom = std::max(bounds.bottom, it->second[i].bottom);
+                    }
+                    update_rect = bounds;
+                }
             }
 
             invalidate_window(c, *win, update_rect, erase != FALSE);
@@ -8069,7 +8272,7 @@ namespace sogen
         }
 
         emulator_pointer handle_NtUserSetClassLongPtr(const syscall_context& c, handle hWnd, int nIndex, emulator_pointer dwNewLong,
-                                                      BOOL /*Ansi*/)
+                                                      BOOL Ansi)
         {
             auto* win = c.proc.windows.get(hWnd);
             if (!win)
@@ -8101,10 +8304,35 @@ namespace sogen
                 old_value = cls.style;
                 cls.style = static_cast<uint32_t>(dwNewLong);
                 break;
-            case gclp_wndproc:
+            case gclp_wndproc: {
+                const bool caller_unicode = Ansi == FALSE;
+                const bool old_unicode = !entry->second.ansi_proc;
+                const auto resolved = resolve_callproc_handle(c, dwNewLong);
+                const auto new_proc = resolved ? resolved->window_proc : dwNewLong;
+                const bool new_unicode = resolved ? callproc_is_unicode(resolved->type, caller_unicode) : caller_unicode;
+
                 old_value = cls.lpfnWndProc;
-                cls.lpfnWndProc = dwNewLong;
+                cls.lpfnWndProc = new_proc;
+                entry->second.ansi_proc = !new_unicode;
+
+                emulator_object<USER_CLASS>{c.win_emu.memory, entry->second.guest_obj_addr}.access([&](USER_CLASS& guest_cls) {
+                    if (new_unicode)
+                    {
+                        guest_cls.CSF_flags &= static_cast<uint16_t>(~CSF_ANSIPROC);
+                    }
+                    else
+                    {
+                        guest_cls.CSF_flags |= CSF_ANSIPROC;
+                    }
+                });
+
+                if (old_value != 0 && caller_unicode != old_unicode)
+                {
+                    const auto cpd_flags = k_cpd_class | (caller_unicode ? k_cpd_unicode_to_ansi : k_cpd_ansi_to_unicode);
+                    old_value = get_or_create_callproc_handle(c, old_value, cpd_flags);
+                }
                 break;
+            }
             case gclp_hmodule:
                 old_value = cls.hInstance;
                 cls.hInstance = dwNewLong;
@@ -8151,6 +8379,38 @@ namespace sogen
             return old_value;
         }
 
+        uint32_t handle_NtUserSetClassLong(const syscall_context& c, handle hWnd, int nIndex, uint32_t dwNewLong, BOOL Ansi)
+        {
+            if (nIndex >= 0)
+            {
+                auto* win = c.proc.windows.get(hWnd);
+                if (!win)
+                {
+                    return 0;
+                }
+
+                const auto entry = c.proc.classes.find(win->class_key);
+                if (entry == c.proc.classes.end())
+                {
+                    return 0;
+                }
+
+                const auto offset = static_cast<uint32_t>(nIndex);
+                if (offset + 4 < offset || offset + 4 > static_cast<uint32_t>(entry->second.wnd_class.cbClsExtra))
+                {
+                    set_guest_last_error(c, 1413); // ERROR_INVALID_INDEX
+                    return 0;
+                }
+
+                const auto address = entry->second.guest_obj_addr + process_context::user_class_extra_offset + offset;
+                const auto old_value = c.win_emu.memory.read_memory<uint32_t>(address);
+                c.win_emu.memory.write_memory(address, dwNewLong);
+                return old_value;
+            }
+
+            return static_cast<uint32_t>(handle_NtUserSetClassLongPtr(c, hWnd, nIndex, static_cast<emulator_pointer>(dwNewLong), Ansi));
+        }
+
         emulator_pointer begin_window_style_change(const syscall_context& c, const handle hWnd, const int nIndex, const uint32_t new_style,
                                                    const callback_id callback)
         {
@@ -8170,7 +8430,7 @@ namespace sogen
         }
 
         emulator_pointer handle_NtUserSetWindowLongPtr(const syscall_context& c, handle hWnd, int nIndex, emulator_pointer dwNewLong,
-                                                       BOOL /*Ansi*/)
+                                                       BOOL Ansi)
         {
             if (nIndex == GWL_STYLE || nIndex == GWL_EXSTYLE)
             {
@@ -8184,6 +8444,8 @@ namespace sogen
             }
 
             emulator_pointer oldValue = 0;
+            bool old_wnd_proc_unicode = win->unicode_proc;
+            const auto resolved_new_callproc = nIndex == GWLP_WNDPROC ? resolve_callproc_handle(c, dwNewLong) : std::nullopt;
 
             win->guest.access([&](USER_WINDOW& guest_win) {
                 if (nIndex >= 0)
@@ -8231,17 +8493,43 @@ namespace sogen
                         }
                         break;
 
-                    case GWLP_WNDPROC:
+                    case GWLP_WNDPROC: {
+                        const bool caller_unicode = Ansi == FALSE;
+                        const auto new_proc = resolved_new_callproc ? resolved_new_callproc->window_proc : dwNewLong;
+                        const bool new_unicode =
+                            resolved_new_callproc ? callproc_is_unicode(resolved_new_callproc->type, caller_unicode) : caller_unicode;
+
                         oldValue = guest_win.lpfnWndProc;
-                        guest_win.lpfnWndProc = dwNewLong;
-                        win->wnd_proc = dwNewLong;
+                        old_wnd_proc_unicode = win->unicode_proc;
+                        guest_win.lpfnWndProc = new_proc;
+                        win->wnd_proc = new_proc;
+                        win->unicode_proc = new_unicode;
+                        if (new_unicode)
+                        {
+                            guest_win.bFlags &= static_cast<uint8_t>(~USER_WINDOW_ANSI_WINDOW_PROC);
+                        }
+                        else
+                        {
+                            guest_win.bFlags |= USER_WINDOW_ANSI_WINDOW_PROC;
+                        }
                         break;
+                    }
 
                     default:
                         break;
                     }
                 }
             });
+
+            if (nIndex == GWLP_WNDPROC && oldValue != 0)
+            {
+                const bool caller_unicode = Ansi == FALSE;
+                if (caller_unicode != old_wnd_proc_unicode)
+                {
+                    const auto cpd_flags = k_cpd_wnd | (caller_unicode ? k_cpd_unicode_to_ansi : k_cpd_ansi_to_unicode);
+                    oldValue = get_or_create_callproc_handle(c, oldValue, cpd_flags);
+                }
+            }
 
             return oldValue;
         }
@@ -8476,9 +8764,14 @@ namespace sogen
             return TRUE;
         }
 
-        NTSTATUS handle_NtUserGetCPD()
+        uint64_t handle_NtUserGetCPD(const syscall_context& c, const hwnd hwnd, const DWORD flags, const emulator_pointer window_proc)
         {
-            return STATUS_SUCCESS;
+            if (!c.proc.windows.get(hwnd))
+            {
+                return 0;
+            }
+
+            return get_or_create_callproc_handle(c, window_proc, flags);
         }
 
         BOOL handle_NtUserSetWindowFNID(const syscall_context& c, const hwnd hwnd, const WORD fnid)
@@ -9381,6 +9674,44 @@ namespace sogen
             return TRUE;
         }
 
+        BOOL handle_NtUserGetMenuItemRect(const syscall_context& c, const hwnd hwnd, const hmenu menu, const UINT item,
+                                          const emulator_pointer rect_ptr)
+        {
+            if (rect_ptr == 0)
+            {
+                return FALSE;
+            }
+
+            const auto* menu_object = c.proc.menus.get(menu);
+            if (!menu_object || item >= menu_object->items.size())
+            {
+                return FALSE;
+            }
+
+            int32_t origin_x = 0;
+            int32_t origin_y = 0;
+            if (hwnd != 0)
+            {
+                const auto* win = c.proc.windows.get(hwnd);
+                if (!win)
+                {
+                    return FALSE;
+                }
+                origin_x = win->x;
+                origin_y = win->y;
+            }
+
+            constexpr int32_t item_width = 64;
+            constexpr int32_t item_height = 20;
+            const RECT rect{
+                .left = origin_x + static_cast<int32_t>(item) * item_width,
+                .top = origin_y,
+                .right = origin_x + static_cast<int32_t>(item + 1) * item_width,
+                .bottom = origin_y + item_height,
+            };
+            return c.emu.try_write_memory(rect_ptr, &rect, sizeof(rect)) ? TRUE : FALSE;
+        }
+
         int32_t handle_NtUserEnableMenuItem(const syscall_context& c, const hmenu menu, const UINT item, const UINT enable)
         {
             auto* menu_object = c.proc.menus.get(menu);
@@ -9968,14 +10299,70 @@ namespace sogen
             return TRUE;
         }
 
-        BOOL handle_NtUserSetActiveWindow()
+        hwnd handle_NtUserSetActiveWindow(const syscall_context& c, const hwnd window)
         {
-            return TRUE;
+            auto& thread = c.thread();
+            const auto previous = thread.active_window;
+            if (window == previous)
+            {
+                return previous;
+            }
+
+            if (window != 0)
+            {
+                const auto* target = c.proc.windows.get(window);
+                if (target == nullptr || target->thread_id != thread.id)
+                {
+                    return 0;
+                }
+            }
+
+            thread.set_active_window(window);
+            set_thread_window_context(c, window);
+            return previous;
+        }
+
+        DWORD handle_NtUserWaitForInputIdle(const syscall_context& c, const handle process_handle, const DWORD /*timeout*/,
+                                            const BOOL /*shared_wow*/)
+        {
+            const auto* process = c.proc.processes.get(process_handle);
+            auto* process_manager = c.win_emu.processes();
+            if (process == nullptr || process_manager == nullptr || c.proc.is_current_process_handle(process_handle))
+            {
+                set_guest_last_error(c, 6);
+                return std::numeric_limits<DWORD>::max();
+            }
+
+            const auto exit_status = process_manager->exit_status(process->process);
+            if (!exit_status || exit_status.status.has_value())
+            {
+                set_guest_last_error(c, 6);
+                return std::numeric_limits<DWORD>::max();
+            }
+
+            return 0;
         }
 
         NTSTATUS handle_NtUserSelectPalette()
         {
             return STATUS_SUCCESS;
+        }
+
+        uint32_t handle_NtUserRealizePalette()
+        {
+            return 0;
+        }
+
+        BOOL handle_NtUserSetGestureConfig(const syscall_context& c, const hwnd window, const DWORD reserved, const uint32_t count,
+                                           const emulator_pointer configurations, const uint32_t size)
+        {
+            constexpr uint32_t gesture_config_size = 12;
+            if (reserved != 0 || size != gesture_config_size || !c.proc.windows.get(window) || (count != 0 && configurations == 0))
+            {
+                return FALSE;
+            }
+
+            return TRUE;
         }
 
         BOOL handle_NtUserSwapMouseButton()
@@ -10311,12 +10698,14 @@ namespace sogen
                 constexpr uint32_t getcleartype = 0x1048;
                 constexpr uint32_t getspeechrecognition = 0x104A;
                 constexpr uint32_t getforegroundlocktimeout = 0x2000;
+                constexpr uint32_t setforegroundlocktimeout = 0x2001;
                 constexpr uint32_t getactivewndtrktimeout = 0x2002;
                 constexpr uint32_t getforegroundflashcount = 0x2004;
                 constexpr uint32_t getcaretwidth = 0x2006;
                 constexpr uint32_t getmouseclicklocktime = 0x2008;
                 constexpr uint32_t getfontsmoothingtype = 0x200A;
                 constexpr uint32_t getfontsmoothingcontrast = 0x200C;
+                constexpr uint32_t setfontsmoothingcontrast = 0x200D;
                 constexpr uint32_t getfocusborderwidth = 0x200E;
                 constexpr uint32_t getfocusborderheight = 0x2010;
                 constexpr uint32_t getfontsmoothingorientation = 0x2012;
@@ -10780,6 +11169,9 @@ namespace sogen
             }
             case spi_action::gettouchpredictionparameters:
                 return get_touch_prediction_parameters(c, param, value);
+            case spi_action::setfontsmoothingcontrast:
+            case spi_action::setforegroundlocktimeout:
+                return param == 0 ? TRUE : fail_with(c, k_error_invalid_parameter);
             case spi_action::getserialkeys:
             case spi_action::getwindowsextension:
                 return fail_with(c, k_error_invalid_parameter);
@@ -10789,6 +11181,49 @@ namespace sogen
             default:
                 return get_setting(c, action, param, value, win_ini);
             }
+        }
+
+        BOOL handle_NtUserGetScrollBarInfo(const syscall_context& c, const hwnd window, const LONG /*id_object*/,
+                                           const emulator_pointer psbi)
+        {
+            if (!c.proc.windows.get(window) || psbi == 0)
+            {
+                return FALSE;
+            }
+
+            struct scrollbar_info
+            {
+                DWORD cb_size;
+                RECT rc_scroll_bar;
+                int32_t dxy_line_button;
+                int32_t xy_thumb_top;
+                int32_t xy_thumb_bottom;
+                int32_t reserved;
+                std::array<DWORD, 6> rgstate;
+            };
+
+            static_assert(sizeof(scrollbar_info) == 60);
+
+            scrollbar_info info{};
+            if (!c.emu.try_read_memory(psbi, &info.cb_size, sizeof(info.cb_size)) || info.cb_size != sizeof(scrollbar_info))
+            {
+                return FALSE;
+            }
+
+            info = {};
+            info.cb_size = sizeof(scrollbar_info);
+            info.dxy_line_button = 17;
+            return c.emu.try_write_memory(psbi, &info, sizeof(info)) ? TRUE : FALSE;
+        }
+
+        BOOL handle_NtUserEnableScrollBar(const syscall_context& c, const hwnd window, const UINT /*sb_flags*/, const UINT /*arrows*/)
+        {
+            return c.proc.windows.get(window) ? TRUE : FALSE;
+        }
+
+        BOOL handle_NtUserRedrawTitle(const syscall_context& c, const hwnd window, const UINT /*flags*/)
+        {
+            return c.proc.windows.get(window) ? TRUE : FALSE;
         }
 
         uint64_t handle_NtUserGetProcessDpiAwarenessContext()
@@ -11652,8 +12087,90 @@ namespace sogen
             return TRUE;
         }
 
-        BOOL handle_NtUserThunkedMenuInfo(const syscall_context&, const hmenu, const emulator_pointer)
+        BOOL handle_NtUserThunkedMenuInfo(const syscall_context& c, const hmenu menu_handle, const emulator_pointer menu_info_address)
         {
+            constexpr uint32_t mim_max_height = 0x1;
+            constexpr uint32_t mim_background = 0x2;
+            constexpr uint32_t mim_help_id = 0x4;
+            constexpr uint32_t mim_menu_data = 0x8;
+            constexpr uint32_t mim_style = 0x10;
+            constexpr uint32_t mim_apply_to_submenus = 0x80000000;
+            constexpr uint32_t menu_style_mask = 0xFC000000;
+
+            struct menu_info64
+            {
+                uint32_t size;
+                uint32_t mask;
+                uint32_t style;
+                uint32_t max_height;
+                uint64_t background_brush;
+                uint32_t context_help_id;
+                uint32_t padding;
+                uint64_t data;
+            };
+
+            if (menu_info_address == 0 || c.proc.menus.get(menu_handle) == nullptr)
+            {
+                return FALSE;
+            }
+
+            const auto info = c.emu.read_memory<menu_info64>(menu_info_address);
+            if (info.size != sizeof(info))
+            {
+                return FALSE;
+            }
+
+            std::vector<hmenu> pending{menu_handle};
+            std::unordered_set<hmenu> visited;
+            while (!pending.empty())
+            {
+                const auto current_handle = pending.back();
+                pending.pop_back();
+                if (!visited.insert(current_handle).second)
+                {
+                    continue;
+                }
+
+                auto* current = c.proc.menus.get(current_handle);
+                if (current == nullptr)
+                {
+                    continue;
+                }
+
+                if ((info.mask & mim_max_height) != 0)
+                {
+                    current->max_height = info.max_height;
+                }
+                if ((info.mask & mim_background) != 0)
+                {
+                    current->background_brush = info.background_brush;
+                }
+                if ((info.mask & mim_help_id) != 0)
+                {
+                    current->context_help_id = info.context_help_id;
+                }
+                if ((info.mask & mim_menu_data) != 0)
+                {
+                    current->data = info.data;
+                }
+                if ((info.mask & mim_style) != 0)
+                {
+                    current->style = (current->style & ~menu_style_mask) | (info.style & menu_style_mask);
+                }
+                current->init_guest();
+
+                if ((info.mask & mim_apply_to_submenus) != 0)
+                {
+                    for (const auto& item : current->items)
+                    {
+                        if (item.submenu != 0)
+                        {
+                            pending.push_back(item.submenu);
+                        }
+                    }
+                }
+            }
+
             return TRUE;
         }
 
@@ -12015,6 +12532,46 @@ namespace sogen
 
             c.win_emu.log.error("Unimplemented NtUserCallTwoParam routine: 0x%X\n", routine);
             return 0;
+        }
+
+        uint32_t handle_NtUserDdeInitialize(const syscall_context& c, const emulator_object<uint64_t> inst_handle,
+                                            const emulator_object<uint64_t> event_hwnd, const emulator_object<uint32_t> monitor_flags,
+                                            const uint32_t /*af_cmd*/, const emulator_pointer /*pcii*/)
+        {
+            if (inst_handle)
+            {
+                const uint64_t synthetic_handle = 0x10000u + c.win_emu.current_thread().id;
+                inst_handle.write(synthetic_handle);
+            }
+            if (event_hwnd)
+            {
+                event_hwnd.write(0);
+            }
+            if (monitor_flags)
+            {
+                monitor_flags.write(0);
+            }
+            return 0; // DMLERR_NO_ERROR
+        }
+
+        BOOL handle_NtUserCsDdeUninitialize(const syscall_context& /*c*/, const handle /*inst_handle*/)
+        {
+            return TRUE;
+        }
+
+        uint32_t handle_NtUserEvent(const syscall_context& /*c*/, const emulator_pointer /*event_packet*/)
+        {
+            return 0;
+        }
+
+        uint32_t handle_NtUserUpdateInstance(const syscall_context& /*c*/, const handle /*inst_handle*/,
+                                             const emulator_object<uint32_t> monitor_flags, const uint32_t /*af_cmd*/)
+        {
+            if (monitor_flags)
+            {
+                monitor_flags.write(0);
+            }
+            return 0; // DMLERR_NO_ERROR
         }
 
         void dispatch_clipboard_message(const syscall_context& c, const callback_id id, clipboard_message_state state, const window& win,

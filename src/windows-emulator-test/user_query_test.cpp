@@ -20,6 +20,14 @@ namespace sogen::syscalls
                                   UINT remove);
     uint32_t handle_NtUserGetKeyState(const syscall_context& c, int32_t virtual_key);
     uint32_t handle_NtUserSendInput(const syscall_context& c, uint32_t input_count, emulator_pointer inputs, int32_t input_size);
+    BOOL handle_NtUserDestroyWindow(const syscall_context& c, hwnd window);
+    hmenu handle_NtUserCreateMenu(const syscall_context& c);
+    BOOL handle_NtUserThunkedMenuItemInfo(const syscall_context& c, hmenu menu, UINT position, BOOL by_position, BOOL insert,
+                                          emulator_object<EMU_MENUITEMINFO> item_info,
+                                          emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> item_text);
+    NTSTATUS handle_NtAddAtomEx(const syscall_context& c, uint64_t atom_name, ULONG length, emulator_object<RTL_ATOM> atom, ULONG flags);
+    NTSTATUS handle_NtQueryInformationAtom(const syscall_context& c, RTL_ATOM atom, uint32_t info_class, emulator_pointer atom_information,
+                                           ULONG atom_information_length, emulator_object<ULONG> return_length);
 }
 
 namespace sogen::test
@@ -732,5 +740,107 @@ namespace sogen::test
             EXPECT_EQ(i, this->emu.memory.read_memory<RAWMOUSE32>(data + sizeof(RAWINPUTHEADER64)).lLastX);
         }
         EXPECT_FALSE(this->peek_raw_input());
+    }
+
+    TEST_F(UserQueryTest, ServerInfoPopulatesDefaultSystemMetrics)
+    {
+        const auto server_info = this->emu.process.user_handles.get_server_info().read();
+        EXPECT_EQ(17, server_info.systemMetrics[2]);  // SM_CXVSCROLL
+        EXPECT_EQ(17, server_info.systemMetrics[3]);  // SM_CYHSCROLL
+        EXPECT_EQ(17, server_info.systemMetrics[9]);  // SM_CYVTHUMB
+        EXPECT_EQ(32, server_info.systemMetrics[11]); // SM_CXICON
+        EXPECT_EQ(32, server_info.systemMetrics[12]); // SM_CYICON
+        EXPECT_EQ(75, server_info.systemMetrics[38]); // SM_CXICONSPACING
+        EXPECT_EQ(16, server_info.systemMetrics[49]); // SM_CXSMICON
+        EXPECT_EQ(16, server_info.systemMetrics[50]); // SM_CYSMICON
+        EXPECT_EQ(1, server_info.systemMetrics[80]);  // SM_CMONITORS
+        EXPECT_EQ(server_info.systemMetrics[9], server_info.dpiDependentSystemMetrics[3]);
+        EXPECT_EQ(server_info.systemMetrics[38], server_info.dpiDependentSystemMetrics[18]);
+    }
+
+    TEST_F(UserQueryTest, DestroyWindowIgnoresReentryWhileInDestroy)
+    {
+        const auto window_handle = this->create_top_level_window();
+        auto* win = this->emu.process.windows.get(window_handle);
+        ASSERT_NE(nullptr, win);
+        win->guest.access([](USER_WINDOW& guest_win) { guest_win.pad_013[0] |= 0x40; });
+
+        EXPECT_EQ(TRUE, syscalls::handle_NtUserDestroyWindow(this->context(), window_handle));
+        EXPECT_NE(nullptr, this->emu.process.windows.get(window_handle));
+    }
+
+    TEST_F(UserQueryTest, QueryInformationAtomReturnsBasicAndTableInformation)
+    {
+        const std::u16string name = u"TestAtomEntry";
+        const auto name_addr = this->storage;
+        const auto atom_addr = this->storage + 0x100;
+        const auto info_addr = this->storage + 0x200;
+        const auto ret_len_addr = this->storage + 0x400;
+
+        this->emu.memory.write_memory(name_addr, name.c_str(), name.size() * sizeof(char16_t));
+        ASSERT_EQ(STATUS_SUCCESS,
+                  syscalls::handle_NtAddAtomEx(this->context(), name_addr, static_cast<ULONG>(name.size() * sizeof(char16_t)),
+                                               {this->emu.memory, atom_addr}, 0));
+        const auto atom = this->emu.memory.read_memory<RTL_ATOM>(atom_addr);
+        ASSERT_NE(0u, atom);
+
+        EXPECT_EQ(STATUS_INVALID_HANDLE,
+                  syscalls::handle_NtQueryInformationAtom(this->context(), 0xFFFF, 0, info_addr, 0x100, {this->emu.memory, ret_len_addr}));
+
+        EXPECT_EQ(STATUS_INFO_LENGTH_MISMATCH,
+                  syscalls::handle_NtQueryInformationAtom(this->context(), atom, 0, info_addr, 4, {this->emu.memory, ret_len_addr}));
+        EXPECT_EQ(STATUS_BUFFER_TOO_SMALL,
+                  syscalls::handle_NtQueryInformationAtom(this->context(), atom, 0, info_addr, 8, {this->emu.memory, ret_len_addr}));
+        const auto required = this->emu.memory.read_memory<ULONG>(ret_len_addr);
+        EXPECT_GT(required, 6u);
+
+        ASSERT_EQ(STATUS_SUCCESS,
+                  syscalls::handle_NtQueryInformationAtom(this->context(), atom, 0, info_addr, 0x100, {this->emu.memory, ret_len_addr}));
+        EXPECT_EQ(static_cast<uint16_t>(name.size() * sizeof(char16_t)), this->emu.memory.read_memory<uint16_t>(info_addr + 4));
+        EXPECT_EQ(name, read_string<char16_t>(this->emu.memory, info_addr + 6));
+
+        ASSERT_EQ(STATUS_SUCCESS,
+                  syscalls::handle_NtQueryInformationAtom(this->context(), 0, 1, info_addr, 0x200, {this->emu.memory, ret_len_addr}));
+        const auto count = this->emu.memory.read_memory<ULONG>(info_addr);
+        ASSERT_GE(count, 1u);
+        bool found = false;
+        for (ULONG i = 0; i < count; ++i)
+        {
+            if (this->emu.memory.read_memory<RTL_ATOM>(info_addr + sizeof(ULONG) + i * sizeof(RTL_ATOM)) == atom)
+            {
+                found = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(found);
+    }
+
+    TEST_F(UserQueryTest, ThunkedMenuItemInfoIgnoresUninitializedCchWithEmptyUnicodeString)
+    {
+        const auto menu = syscalls::handle_NtUserCreateMenu(this->context());
+        ASSERT_NE(0u, menu);
+
+        const auto info_addr = this->storage;
+        const auto text_addr = this->storage + 0x100;
+        EMU_MENUITEMINFO info{};
+        info.cbSize = sizeof(info);
+        info.fMask = MIIM_ID | MIIM_STRING;
+        info.wID = 42;
+        info.dwTypeData = 0x1234;
+        info.cch = 0x7FFFFFFF;
+        this->emu.memory.write_memory(info_addr, info);
+
+        UNICODE_STRING<EmulatorTraits<Emu64>> empty_text{};
+        empty_text.Length = 0;
+        empty_text.MaximumLength = 0;
+        empty_text.Buffer = 0;
+        this->emu.memory.write_memory(text_addr, empty_text);
+
+        EXPECT_EQ(TRUE, syscalls::handle_NtUserThunkedMenuItemInfo(this->context(), menu, 0, TRUE, TRUE, {this->emu.memory, info_addr},
+                                                                   {this->emu.memory, text_addr}));
+        const auto* stored = this->emu.process.menus.get(menu);
+        ASSERT_NE(nullptr, stored);
+        ASSERT_EQ(1u, stored->items.size());
+        EXPECT_TRUE(stored->items[0].text.empty());
     }
 }

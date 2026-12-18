@@ -141,21 +141,26 @@ namespace sogen
 
         // user32 creates system-class windows from the atoms in SERVERINFO.atomSysClass, indexed by ICLS_*: the dialog
         // manager maps control-class ordinals (0x80 Button to 0x85 ComboBox) through it and abandons the whole dialog
-        // when an atom names no class, and a combo box creates its drop-down list as ICLS_COMBOLISTBOX.
+        // when an atom names no class, combo boxes use ICLS_COMBOLISTBOX, and DDEML uses ICLS_DDEMLMOTHER (9) et al.
         void seed_system_class_atoms(process_context& process)
         {
-            static constexpr std::array<std::u16string_view, 6> dialog_control_classes = {
-                u"Button", u"Edit", u"Static", u"ListBox", u"ScrollBar", u"ComboBox",
+            static constexpr std::array<std::u16string_view, 16> system_classes = {
+                u"Button",          u"Edit",
+                u"Static",          u"ListBox",
+                u"ScrollBar",       u"ComboBox",
+                u"MDIClient",       u"ComboLBox",
+                u"DDEMLEvent",      u"DDEMLMom",
+                u"DDEMLAnsiClient", u"DDEMLUnicodeClient",
+                u"DDEMLAnsiServer", u"DDEMLUnicodeServer",
+                u"DDEML16Bit",      u"IME",
             };
-            constexpr size_t icls_combo_list_box = 7;
             constexpr size_t icls_dialog = 18;
 
             process.user_handles.get_server_info().access([&](USER_SERVERINFO& server_info) {
-                for (size_t i = 0; i < dialog_control_classes.size(); ++i)
+                for (size_t i = 0; i < system_classes.size(); ++i)
                 {
-                    server_info.atomSysClass[i] = process.add_or_find_atom(std::u16string{dialog_control_classes[i]});
+                    server_info.atomSysClass[i] = process.add_or_find_atom(std::u16string{system_classes[i]});
                 }
-                server_info.atomSysClass[icls_combo_list_box] = process.add_or_find_atom(u"ComboLBox");
                 server_info.atomSysClass[icls_dialog] = builtin_dialog_class_atom;
             });
         }

@@ -11,6 +11,12 @@ namespace sogen::syscalls
                                          emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> class_name,
                                          emulator_object<EMU_WNDCLASSEX> wnd_class_ex, emulator_pointer menu_name, BOOL ansi);
     emulator_pointer handle_NtUserSetClassLongPtr(const syscall_context& c, handle hWnd, int nIndex, emulator_pointer dwNewLong, BOOL Ansi);
+    emulator_pointer handle_NtUserSetWindowLongPtr(const syscall_context& c, handle hWnd, int nIndex, emulator_pointer dwNewLong,
+                                                   BOOL Ansi);
+    uint64_t handle_NtUserMessageCall(const syscall_context& c, hwnd hwnd, UINT msg, uint64_t w_param, uint64_t l_param,
+                                      uint64_t result_info, DWORD type, BOOL ansi);
+    uint64_t completion_NtUserMessageCall(const syscall_context& c, hwnd hwnd, UINT msg, uint64_t w_param, uint64_t l_param,
+                                          uint64_t result_info, DWORD type, BOOL ansi);
 }
 
 namespace sogen::test
@@ -233,5 +239,105 @@ namespace sogen::test
             EXPECT_EQ(this->emu.process.classes.end(), this->emu.process.classes.find(std::u16string{class_name}));
             EXPECT_FALSE(this->emu.process.find_atom(class_name).has_value()) << class_extra;
         }
+    }
+
+    TEST_F(WindowClassTest, CrossEncodingClassAndWindowSubclassingUsesCallProcHandles)
+    {
+        const auto atom = this->register_class(0);
+        ASSERT_NE(0u, atom);
+
+        const emulator_object<EMU_WNDCLASSEX> info_obj{this->emu.memory, this->storage + 0x600};
+        const emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> name_obj{this->emu.memory, this->storage + 0x100};
+
+        // Querying a Unicode class via ANSI GetClassInfoEx must return a CPD handle wrapping the Unicode proc.
+        ASSERT_EQ(atom, syscalls::handle_NtUserGetClassInfoEx(this->context, 0, name_obj, info_obj, 0, TRUE));
+        const auto ansi_info = info_obj.read();
+        EXPECT_EQ(0xFFFF0000u, ansi_info.lpfnWndProc & 0xFFFF0000u);
+        const auto class_slot = static_cast<uint32_t>(ansi_info.lpfnWndProc & 0xFFFFu);
+        const auto class_entry = this->emu.process.user_handles.get_handle_table().read(class_slot);
+        ASSERT_EQ(TYPE_CALLPROC, class_entry.bType);
+        const auto class_cpd = this->emu.memory.read_memory<USER_CALLPROC>(class_entry.pHead);
+        EXPECT_EQ(test_class.lpfnWndProc, class_cpd.window_proc);
+        EXPECT_NE(0u, class_cpd.type & 0x0001u);
+
+        // Subclassing a Unicode window with an ANSI proc updates the window encoding and returns a CPD handle;
+        // restoring that CPD handle unwraps the original Unicode proc and clears USER_WINDOW_ANSI_WINDOW_PROC.
+        const auto hwnd_handle = this->create_window();
+        auto* win = this->emu.process.windows.get(hwnd_handle);
+        ASSERT_NE(nullptr, win);
+        win->handle = hwnd_handle.bits;
+        win->thread_id = this->emu.vcpu(0).active_thread->id;
+        win->wnd_proc = test_class.lpfnWndProc;
+        win->unicode_proc = true;
+        win->guest.access([&](USER_WINDOW& guest_win) {
+            guest_win.hWnd = hwnd_handle.bits;
+            guest_win.lpfnWndProc = test_class.lpfnWndProc;
+            guest_win.bFlags &= static_cast<uint8_t>(~USER_WINDOW_ANSI_WINDOW_PROC);
+        });
+
+        constexpr emulator_pointer ansi_subclass_proc = 0x140009000;
+        const auto old_proc_cpd =
+            syscalls::handle_NtUserSetWindowLongPtr(this->context, hwnd_handle, GWLP_WNDPROC, ansi_subclass_proc, TRUE);
+        EXPECT_EQ(0xFFFF0000u, old_proc_cpd & 0xFFFF0000u);
+        EXPECT_FALSE(win->unicode_proc);
+        EXPECT_EQ(ansi_subclass_proc, win->wnd_proc);
+        EXPECT_NE(0u, win->guest.read().bFlags & USER_WINDOW_ANSI_WINDOW_PROC);
+
+        const auto restored_prev = syscalls::handle_NtUserSetWindowLongPtr(this->context, hwnd_handle, GWLP_WNDPROC, old_proc_cpd, TRUE);
+        EXPECT_EQ(ansi_subclass_proc, restored_prev);
+        EXPECT_TRUE(win->unicode_proc);
+        EXPECT_EQ(test_class.lpfnWndProc, win->wnd_proc);
+        EXPECT_EQ(0u, win->guest.read().bFlags & USER_WINDOW_ANSI_WINDOW_PROC);
+    }
+
+    TEST_F(WindowClassTest, CallWindowProcTranslatesAnsiWmGetTextForUnicodeTarget)
+    {
+        const auto hwnd_handle = this->create_window();
+        auto* win = this->emu.process.windows.get(hwnd_handle);
+        ASSERT_NE(nullptr, win);
+        win->handle = hwnd_handle.bits;
+        win->thread_id = this->emu.vcpu(0).active_thread->id;
+        win->wnd_proc = 0x140005000;
+        win->unicode_proc = true;
+        win->guest.access([&](USER_WINDOW& guest_win) {
+            guest_win.hWnd = hwnd_handle.bits;
+            guest_win.lpfnWndProc = win->wnd_proc;
+        });
+
+        const auto cpd = syscalls::handle_NtUserSetWindowLongPtr(this->context, hwnd_handle, GWLP_WNDPROC, 0x140006000, TRUE);
+        ASSERT_EQ(0xFFFF0000u, cpd & 0xFFFF0000u);
+
+        // Provide a 10-byte ANSI buffer followed by a canary dword that a raw UTF-16 write of "6/16/2004" (20 bytes) would smash.
+        constexpr uint32_t canary = 0xDEADBEEFu;
+        const auto ansi_buf = this->storage + 0x800;
+        this->emu.memory.write_memory(ansi_buf + 10, canary);
+
+        constexpr DWORD fnid_callwindowproc = 0x2B4;
+        syscalls::handle_NtUserMessageCall(this->context, hwnd_handle.bits, WM_GETTEXT, 10, ansi_buf, cpd, fnid_callwindowproc, TRUE);
+
+        auto& thread = *this->emu.vcpu(0).active_thread;
+        ASSERT_FALSE(thread.callback_stack.empty());
+        auto& frame = thread.callback_stack.back();
+        auto* state = dynamic_cast<message_call_state*>(frame.state.get());
+        ASSERT_NE(nullptr, state);
+        ASSERT_NE(0u, state->scratch_text);
+        ASSERT_NE(ansi_buf, state->scratch_text);
+
+        // Simulate the Unicode target wndproc filling the scratch buffer with UTF-16 "6/16/2004\0".
+        constexpr std::u16string_view wide_date = u"6/16/2004";
+        this->emu.memory.write_memory(state->scratch_text, wide_date.data(), (wide_date.size() + 1) * sizeof(char16_t));
+
+        auto completion_context = this->context;
+        completion_context.is_callback_completion = true;
+        completion_context.current_completion_state = frame.state.get();
+        completion_context.previous_callback_result.value = wide_date.size();
+        const auto copied = syscalls::completion_NtUserMessageCall(completion_context, hwnd_handle.bits, WM_GETTEXT, 10, ansi_buf, cpd,
+                                                                   fnid_callwindowproc, TRUE);
+        EXPECT_EQ(9u, copied);
+
+        std::array<char, 10> out{};
+        this->emu.memory.read_memory(ansi_buf, out.data(), out.size());
+        EXPECT_EQ(std::string_view{"6/16/2004"}, std::string_view{out.data()});
+        EXPECT_EQ(canary, this->emu.memory.read_memory<uint32_t>(ansi_buf + 10));
     }
 }
