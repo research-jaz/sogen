@@ -14,6 +14,7 @@ namespace sogen::kvm::detail
     constexpr uint64_t page_table_entry_present = 1ull << 0;
     constexpr uint64_t page_table_entry_writable = 1ull << 1;
     constexpr uint64_t page_table_entry_user = 1ull << 2;
+    constexpr uint64_t page_table_entry_no_execute = 1ull << 63;
     constexpr uint64_t page_table_entry_address_mask = 0x000FFFFFFFFFF000ull;
     constexpr uint64_t internal_page_table_base = 0x0000007000000000ull;
 
@@ -197,9 +198,9 @@ namespace sogen::kvm::detail
     }
 
     template <typename PageTableViews, typename AllocateInternalPageFn>
-    inline void ensure_virtual_mapping(PageTableViews& page_table_views, const uint64_t pml4_gpa,
+    inline bool ensure_virtual_mapping(PageTableViews& page_table_views, const uint64_t pml4_gpa,
                                        AllocateInternalPageFn&& allocate_internal_page, const uint64_t guest_address,
-                                       const uint64_t physical_page_base, const bool user_accessible = true)
+                                       const uint64_t physical_page_base, const bool user_accessible = true, const bool no_execute = false)
     {
         const auto page_base = align_down_to_page(guest_address);
         const auto pml4_index = static_cast<size_t>((page_base >> 39) & 0x1FF);
@@ -217,7 +218,59 @@ namespace sogen::kvm::detail
         {
             entry |= page_table_entry_user;
         }
+        if (no_execute)
+        {
+            entry |= page_table_entry_no_execute;
+        }
+        const auto previous = pt_entries[pt_index];
         pt_entries[pt_index] = entry;
+        return (previous & page_table_entry_present) != 0 && previous != entry;
+    }
+
+    template <typename PageTableViews>
+    inline uint64_t* find_page_table_entry(PageTableViews& page_table_views, const uint64_t pml4_gpa, const uint64_t guest_address)
+    {
+        const auto page_base = align_down_to_page(guest_address);
+        const auto pml4_index = static_cast<size_t>((page_base >> 39) & 0x1FF);
+        const auto pdpt_index = static_cast<size_t>((page_base >> 30) & 0x1FF);
+        const auto pd_index = static_cast<size_t>((page_base >> 21) & 0x1FF);
+        const auto pt_index = static_cast<size_t>((page_base >> 12) & 0x1FF);
+
+        const auto lookup_child = [&](const uint64_t table_gpa, const size_t index) -> std::optional<uint64_t> {
+            const auto it = page_table_views.find(table_gpa);
+            if (it == page_table_views.end() || it->second == nullptr)
+            {
+                return std::nullopt;
+            }
+            const auto entry = it->second[index];
+            if ((entry & page_table_entry_present) == 0)
+            {
+                return std::nullopt;
+            }
+            return entry & page_table_entry_address_mask;
+        };
+
+        const auto pdpt_gpa = lookup_child(pml4_gpa, pml4_index);
+        if (!pdpt_gpa)
+        {
+            return nullptr;
+        }
+        const auto pd_gpa = lookup_child(*pdpt_gpa, pdpt_index);
+        if (!pd_gpa)
+        {
+            return nullptr;
+        }
+        const auto pt_gpa = lookup_child(*pd_gpa, pd_index);
+        if (!pt_gpa)
+        {
+            return nullptr;
+        }
+        const auto pt_it = page_table_views.find(*pt_gpa);
+        if (pt_it == page_table_views.end() || pt_it->second == nullptr)
+        {
+            return nullptr;
+        }
+        return &pt_it->second[pt_index];
     }
 
     template <typename PageMap>

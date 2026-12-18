@@ -33,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include <utils/finally.hpp>
 #include <utils/object.hpp>
 
 #ifndef MSR_LSTAR
@@ -134,6 +135,29 @@ namespace sogen::kvm
         constexpr uint16_t task_state_selector = 0x38;
         constexpr uint16_t tss_descriptor_limit = 0x67;
         constexpr uint8_t exception_ist_index = 1;
+
+        constexpr bool is_compat_code_selector(const uint16_t selector)
+        {
+            return selector != kernel_code_selector && (selector | 3u) != 0x33;
+        }
+
+        kvm_segment make_kernel_code_segment()
+        {
+            kvm_segment segment{};
+            segment.base = 0;
+            segment.limit = 0xFFFFFFFF;
+            segment.selector = kernel_code_selector;
+            segment.type = 0xB;
+            segment.present = 1;
+            segment.dpl = 0;
+            segment.db = 0;
+            segment.s = 1;
+            segment.l = 1;
+            segment.g = 1;
+            segment.avl = 0;
+            segment.unusable = 0;
+            return segment;
+        }
 
         bool exception_has_error_code(const uint32_t vector)
         {
@@ -471,6 +495,13 @@ namespace sogen::kvm
                 this->stop_requested_ = false;
                 this->vcpu_thread_.store(pthread_self(), std::memory_order_release);
                 this->run_->immediate_exit = 0;
+                const auto settle_guard = utils::finally([&] {
+                    if (this->stop_requested_)
+                    {
+                        this->settle_iretq_trampoline_on_stop();
+                        this->clear_pending_exception_state();
+                    }
+                });
 
                 // The access of a KVM_EXIT_MMIO is only carried out by the next KVM_RUN, on whatever register state the
                 // vCPU holds then. Returning before that would hand the access to the next thread scheduled on this vCPU,
@@ -491,15 +522,38 @@ namespace sogen::kvm
                         continue;
                     }
 
+                    if (!single_step && this->compat_entry_pending_)
+                    {
+                        this->compat_entry_pending_ = false;
+                        this->prepare_compat_entry_trampoline();
+                    }
+
                     this->refresh_mmio_pages();
                     this->flush_dirty_mappings();
+                    const bool flushing_tlb = this->tlb_flush_needed_;
+                    if (flushing_tlb)
+                    {
+                        this->tlb_flush_needed_ = false;
+                        this->flush_translation_cache();
+                    }
                     this->flush_register_cache();
 
-                    this->run_active_ = true;
+                    this->kick_sent_.store(false, std::memory_order_release);
+                    this->run_active_.store(true, std::memory_order_seq_cst);
+                    if (this->stop_requested_.load(std::memory_order_seq_cst))
+                    {
+                        this->run_->immediate_exit = 1;
+                    }
+                    this->vcpu_events_may_be_dirty_ = true;
                     const auto rc = ::ioctl(this->vcpu_fd_.get(), KVM_RUN, 0);
-                    this->run_active_ = false;
+                    this->run_active_.store(false, std::memory_order_release);
                     mmio_completion_pending = false;
-                    this->invalidate_register_cache();
+                    this->invalidate_register_cache(rc == 0);
+
+                    if (rc < 0 && flushing_tlb)
+                    {
+                        this->tlb_flush_needed_ = true;
+                    }
 
                     if (rc < 0)
                     {
@@ -522,6 +576,7 @@ namespace sogen::kvm
                         const auto rip = this->read_instruction_pointer();
                         if (this->syscall_hook_ && rip == (this->syscall_hook_page_ + 1))
                         {
+                            this->vcpu_events_may_be_dirty_ = false;
                             if (const auto executed_rip = this->handle_syscall_halt())
                             {
                                 if (single_step)
@@ -599,7 +654,7 @@ namespace sogen::kvm
 
             void stop() override
             {
-                this->stop_requested_ = true;
+                this->stop_requested_.store(true, std::memory_order_seq_cst);
 
                 if (this->run_ != nullptr)
                 {
@@ -608,10 +663,10 @@ namespace sogen::kvm
                     this->run_->immediate_exit = 1;
                 }
 
-                if (this->run_active_)
+                if (this->run_active_.load(std::memory_order_seq_cst) && !this->kick_sent_.exchange(true, std::memory_order_acq_rel))
                 {
                     // The vCPU may already be executing guest code, where immediate_exit no longer
-                    // applies. Signal the vCPU thread to force the in-flight KVM_RUN to return EINTR.
+                    // applies. Signal the vCPU thread once per KVM_RUN to force it to return EINTR.
                     pthread_kill(this->vcpu_thread_.load(std::memory_order_acquire), this->kick_signal_);
                 }
             }
@@ -865,7 +920,17 @@ namespace sogen::kvm
                     }
                     else
                     {
-                        std::memcpy(&segment.selector, value, (std::min)(size, sizeof(segment.selector)));
+                        uint16_t selector{};
+                        std::memcpy(&selector, value, (std::min)(size, sizeof(selector)));
+                        if (mapping.name == register_name::cs)
+                        {
+                            segment = detail::make_segment(selector, true, (selector & 3u) == 3u);
+                            this->compat_entry_pending_ = is_compat_code_selector(selector);
+                        }
+                        else
+                        {
+                            segment.selector = selector;
+                        }
                     }
                     this->set_sregs(sregs);
                     return size;
@@ -945,12 +1010,15 @@ namespace sogen::kvm
 
                 register_snapshot snapshot{};
                 std::memcpy(&snapshot, register_data.data(), sizeof(snapshot));
+                snapshot.sregs.efer |= (1ull << 11); // NXE
                 this->set_regs(snapshot.regs);
                 this->set_sregs(snapshot.sregs);
                 this->set_xsave(snapshot.xsave);
                 this->set_msr(MSR_STAR, snapshot.star);
                 this->set_msr(MSR_LSTAR, snapshot.lstar);
                 this->set_msr(MSR_SYSCALL_MASK, snapshot.sfmask);
+                this->compat_entry_pending_ = is_compat_code_selector(snapshot.sregs.cs.selector);
+                this->clear_pending_exception_state();
             }
 
             bool has_violation() const override
@@ -1095,7 +1163,7 @@ namespace sogen::kvm
             emulator_hook* hook_memory_violation(memory_violation_hook_callback callback) override
             {
                 auto* hook = this->make_hook();
-                this->memory_violation_hooks_[hook] = std::move(callback);
+                this->memory_violation_hooks_.emplace_back(hook, std::move(callback));
                 return hook;
             }
 
@@ -1117,7 +1185,7 @@ namespace sogen::kvm
                 this->instruction_hooks_.erase(hook);
                 this->basic_block_hooks_.erase(hook);
                 this->interrupt_hooks_.erase(hook);
-                this->memory_violation_hooks_.erase(hook);
+                std::erase_if(this->memory_violation_hooks_, [hook](const auto& entry) { return entry.first == hook; });
                 this->memory_execution_hooks_.erase(hook);
                 this->memory_read_hooks_.erase(hook);
                 this->memory_write_hooks_.erase(hook);
@@ -1184,7 +1252,7 @@ namespace sogen::kvm
                     page->permissions = memory_permission::read;
                     const auto chunk = (std::min)(static_cast<size_t>(page_size), size - offset);
                     region.read_cb(offset, page->host_page, chunk);
-                    this->ensure_virtual_mapping(guest_address, this->ensure_guest_physical_page(*page));
+                    this->ensure_virtual_mapping(guest_address, this->ensure_guest_physical_page(*page), true, true);
                 }
 
                 this->rebuild_mappings();
@@ -1210,6 +1278,7 @@ namespace sogen::kvm
                     }
                 }
 
+                const bool no_execute = (permissions & memory_permission::exec) == memory_permission::none;
                 if (can_batch_map)
                 {
                     auto backing = allocate_backing_memory(size);
@@ -1226,7 +1295,7 @@ namespace sogen::kvm
                         page->owned_page = backing;
                         page->host_page = backing_base + offset;
                         page->permissions = permissions;
-                        this->ensure_virtual_mapping(guest_address, this->ensure_guest_physical_page(*page));
+                        this->ensure_virtual_mapping(guest_address, this->ensure_guest_physical_page(*page), true, no_execute);
                     }
 
                     this->rebuild_mappings();
@@ -1250,7 +1319,7 @@ namespace sogen::kvm
                     }
 
                     page->permissions = permissions;
-                    this->ensure_virtual_mapping(guest_address, this->ensure_guest_physical_page(*page));
+                    this->ensure_virtual_mapping(guest_address, this->ensure_guest_physical_page(*page), true, no_execute);
                 }
 
                 this->rebuild_mappings();
@@ -1275,6 +1344,7 @@ namespace sogen::kvm
                 // Alias the guest pages directly onto the caller's host memory (e.g. a GPU-shared buffer).
                 // owned_page stays null so unmap never frees it; the KVM memslot maps the guest physical
                 // page straight onto the host page, so guest and host see it coherently.
+                const bool no_execute = (permissions & memory_permission::exec) == memory_permission::none;
                 auto* host_base = static_cast<uint8_t*>(host_pointer);
                 for (size_t offset = 0; offset < size; offset += page_size)
                 {
@@ -1288,7 +1358,7 @@ namespace sogen::kvm
                     page->owned_page = nullptr;
                     page->host_page = host_base + offset;
                     page->permissions = permissions;
-                    this->ensure_virtual_mapping(guest_address, this->ensure_guest_physical_page(*page));
+                    this->ensure_virtual_mapping(guest_address, this->ensure_guest_physical_page(*page), true, no_execute);
                 }
 
                 this->rebuild_mappings();
@@ -1325,6 +1395,12 @@ namespace sogen::kvm
                     if (entry->second && entry->second->physical_page)
                     {
                         this->gpa_pages_.erase(*entry->second->physical_page);
+                    }
+                    if (auto* const pte = detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, address + offset);
+                        pte != nullptr && (*pte & detail::page_table_entry_present) != 0)
+                    {
+                        *pte = 0;
+                        this->tlb_flush_needed_ = true;
                     }
                     this->mapped_pages_.erase(entry);
                 }
@@ -1380,6 +1456,28 @@ namespace sogen::kvm
                     }
 
                     page.permissions = permissions;
+
+                    if (page.physical_page)
+                    {
+                        if (auto* const pte = detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, address + offset);
+                            pte != nullptr)
+                        {
+                            const bool want_nx = (permissions & memory_permission::exec) == memory_permission::none;
+                            const bool is_nx = (*pte & detail::page_table_entry_no_execute) != 0;
+                            if (want_nx != is_nx)
+                            {
+                                if (want_nx)
+                                {
+                                    *pte |= detail::page_table_entry_no_execute;
+                                }
+                                else
+                                {
+                                    *pte &= ~detail::page_table_entry_no_execute;
+                                }
+                                this->tlb_flush_needed_ = true;
+                            }
+                        }
+                    }
                 }
 
                 if (memslot_change)
@@ -1423,6 +1521,14 @@ namespace sogen::kvm
                     throw std::runtime_error("KVM does not support the required KVM_CAP_XSAVE extension");
                 }
 
+#if defined(KVM_CAP_SYNC_REGS) && defined(KVM_SYNC_X86_REGS) && defined(KVM_SYNC_X86_SREGS)
+                const auto synchronized_registers = ::ioctl(this->kvm_fd_.get(), KVM_CHECK_EXTENSION, KVM_CAP_SYNC_REGS);
+                constexpr auto required_synchronized_registers = KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS;
+                this->synchronized_registers_ =
+                    synchronized_registers >= 0 &&
+                    (static_cast<uint64_t>(synchronized_registers) & required_synchronized_registers) == required_synchronized_registers;
+#endif
+
                 this->vcpu_mmap_size_ = static_cast<size_t>(::ioctl(this->kvm_fd_.get(), KVM_GET_VCPU_MMAP_SIZE, 0));
                 if (this->vcpu_mmap_size_ < sizeof(kvm_run))
                 {
@@ -1449,6 +1555,13 @@ namespace sogen::kvm
                     this->run_ = nullptr;
                     throw_errno("mmap(KVM_RUN)");
                 }
+
+#if defined(KVM_CAP_SYNC_REGS) && defined(KVM_SYNC_X86_REGS) && defined(KVM_SYNC_X86_SREGS)
+                if (this->synchronized_registers_)
+                {
+                    this->run_->kvm_valid_regs = KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS;
+                }
+#endif
 
                 this->initialize_cpuid();
             }
@@ -1497,7 +1610,7 @@ namespace sogen::kvm
                 sregs.cr0 = 0x80000033ull;                                    // PE | MP | ET | NE | PG
                 sregs.cr4 = 0x620ull | (this->xcr0_mask_ ? (1ull << 18) : 0); // PAE | OSFXSR | OSXMMEXCPT | OSXSAVE
                 sregs.cr3 = this->pml4_gpa_;
-                sregs.efer = (1ull << 0) | (1ull << 8) | (1ull << 10); // SCE | LME | LMA
+                sregs.efer = (1ull << 0) | (1ull << 8) | (1ull << 10) | (1ull << 11); // SCE | LME | LMA | NXE
                 this->set_sregs(sregs);
 
                 auto regs = this->get_regs();
@@ -1669,7 +1782,7 @@ namespace sogen::kvm
 
                 if (map_into_guest)
                 {
-                    this->ensure_virtual_mapping(result, page_gpa, false);
+                    this->ensure_virtual_mapping(result, page_gpa, false, !executable);
                 }
 
                 this->rebuild_mappings();
@@ -1702,14 +1815,18 @@ namespace sogen::kvm
                 return *page.physical_page;
             }
 
-            void ensure_virtual_mapping(uint64_t guest_address, uint64_t physical_page, bool user_accessible = true)
+            void ensure_virtual_mapping(uint64_t guest_address, uint64_t physical_page, bool user_accessible = true,
+                                        bool no_execute = false)
             {
-                detail::ensure_virtual_mapping(
-                    this->page_table_views_, this->pml4_gpa_,
-                    [this](const bool executable, const bool map_into_guest) {
-                        return this->allocate_internal_page(executable, map_into_guest);
-                    },
-                    guest_address, physical_page, user_accessible);
+                if (detail::ensure_virtual_mapping(
+                        this->page_table_views_, this->pml4_gpa_,
+                        [this](const bool executable, const bool map_into_guest) {
+                            return this->allocate_internal_page(executable, map_into_guest);
+                        },
+                        guest_address, physical_page, user_accessible, no_execute))
+                {
+                    this->tlb_flush_needed_ = true;
+                }
             }
 
             // Defer the (O(total mappings)) memslot reconciliation. A single high-level memory operation can
@@ -2103,9 +2220,10 @@ namespace sogen::kvm
                     return true;
                 }
 
-                for (auto& [_, hook] : this->memory_violation_hooks_)
+                for (size_t i = this->memory_violation_hooks_.size(); i > 0; --i)
                 {
-                    const auto result = hook(*this, violation_address, mmio.len, operation, violation_type);
+                    const auto result =
+                        this->memory_violation_hooks_[i - 1].second(*this, violation_address, mmio.len, operation, violation_type);
                     if (result == memory_violation_continuation::restart && is_accessible())
                     {
                         this->complete_mmio_from_guest_memory(violation_address);
@@ -2131,11 +2249,19 @@ namespace sogen::kvm
                 if (exception == 14 && !this->memory_violation_hooks_.empty())
                 {
                     const auto fault_address = this->reg<uint64_t>(x86_register::cr2);
-                    const auto operation = (error_code & 0x2) ? memory_operation::write : memory_operation::read;
-                    const auto type = (error_code & 0x1) ? memory_violation_type::protection : memory_violation_type::unmapped;
-                    for (auto& [_, hook] : this->memory_violation_hooks_)
+                    memory_operation operation = memory_operation::read;
+                    if ((error_code & 0x10) != 0)
                     {
-                        const auto result = hook(*this, fault_address, 1, operation, type);
+                        operation = memory_operation::exec;
+                    }
+                    else if ((error_code & 0x2) != 0)
+                    {
+                        operation = memory_operation::write;
+                    }
+                    const auto type = (error_code & 0x1) ? memory_violation_type::protection : memory_violation_type::unmapped;
+                    for (size_t i = this->memory_violation_hooks_.size(); i > 0; --i)
+                    {
+                        const auto result = this->memory_violation_hooks_[i - 1].second(*this, fault_address, 1, operation, type);
                         if (result == memory_violation_continuation::resume || result == memory_violation_continuation::restart)
                         {
                             return true;
@@ -2180,12 +2306,18 @@ namespace sogen::kvm
                 if (result.return_frame)
                 {
                     this->write_memory(frame_address, &*result.return_frame, sizeof(*result.return_frame));
+                    this->compat_entry_pending_ = false;
                 }
                 return result.handled;
             }
 
             void clear_pending_exception_state()
             {
+                if (!this->vcpu_events_may_be_dirty_)
+                {
+                    return;
+                }
+
                 // After the synthetic IDT has delivered an exception and we have rewound the vCPU to the
                 // faulting context, KVM may still hold a pending exception/interrupt event. On AMD (SVM)
                 // that stale event gets re-injected on the next entry, cascading into a triple fault;
@@ -2197,18 +2329,38 @@ namespace sogen::kvm
                     return;
                 }
 
+                // Linux KVM hides exception.injected/pending in KVM_GET_VCPU_EVENTS for software
+                // exceptions (#BP=3, #OF=4) and interrupt.injected for software interrupts (INT n),
+                // while leaving .nr populated. If the caller subsequently changes RIP (e.g. on a
+                // thread switch), that hidden event would be injected into the new thread at RIP+1.
+                // Check .nr and interrupt.shadow too, and zero them when clearing.
+                if (events.exception.injected == 0 && events.exception.pending == 0 && events.exception.nr == 0 &&
+                    events.exception.has_error_code == 0 && events.exception_has_payload == 0 && events.interrupt.injected == 0 &&
+                    events.interrupt.nr == 0 && events.interrupt.soft == 0 && events.interrupt.shadow == 0 && events.nmi.injected == 0 &&
+                    events.nmi.pending == 0)
+                {
+                    this->vcpu_events_may_be_dirty_ = false;
+                    return;
+                }
+
                 events.exception.injected = 0;
                 events.exception.pending = 0;
+                events.exception.nr = 0;
                 events.exception.has_error_code = 0;
                 events.exception.error_code = 0;
                 events.exception_has_payload = 0;
                 events.exception_payload = 0;
                 events.interrupt.injected = 0;
+                events.interrupt.nr = 0;
+                events.interrupt.soft = 0;
                 events.interrupt.shadow = 0;
                 events.nmi.injected = 0;
                 events.nmi.pending = 0;
 
-                (void)::ioctl(this->vcpu_fd_.get(), KVM_SET_VCPU_EVENTS, &events);
+                if (::ioctl(this->vcpu_fd_.get(), KVM_SET_VCPU_EVENTS, &events) == 0)
+                {
+                    this->vcpu_events_may_be_dirty_ = false;
+                }
             }
 
             bool handle_debug_exit()
@@ -2367,24 +2519,214 @@ namespace sogen::kvm
                 this->sregs_cache_dirty_ = true;
             }
 
+            void flush_translation_cache()
+            {
+                if (!this->kvm_live_cr4_valid_)
+                {
+                    kvm_sregs live{};
+                    check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_GET_SREGS, &live), "KVM_GET_SREGS");
+                    this->kvm_live_cr4_ = live.cr4;
+                    this->kvm_live_cr4_valid_ = true;
+                }
+
+                // Toggling CR4.PGE relative to KVM's currently loaded CR4 forces KVM_REQ_TLB_FLUSH_GUEST
+                // on both Intel VMX and AMD SVM even when CR3 is unchanged (Linux 6.x+/7.0 skip TLB flush
+                // on identical CR3). Sogen never sets PTE_GLOBAL, so leaving PGE flipped until the next
+                // flush avoids the extra KVM_SET_SREGS round-trip and rides on KVM_SYNC_X86_SREGS.
+                auto sregs = this->get_sregs();
+                if (((sregs.cr4 ^ this->kvm_live_cr4_) & (1ull << 7)) == 0)
+                {
+                    sregs.cr4 ^= (1ull << 7);
+                }
+                this->set_sregs(sregs);
+            }
+
             void flush_register_cache()
             {
                 if (this->regs_cache_dirty_)
                 {
-                    check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_REGS, &this->regs_cache_), "KVM_SET_REGS");
+#if defined(KVM_CAP_SYNC_REGS) && defined(KVM_SYNC_X86_REGS)
+                    if (this->synchronized_registers_)
+                    {
+                        this->run_->s.regs.regs = this->regs_cache_;
+                        this->run_->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
+                    }
+                    else
+#endif
+                    {
+                        check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_REGS, &this->regs_cache_), "KVM_SET_REGS");
+                    }
                     this->regs_cache_dirty_ = false;
                 }
                 if (this->sregs_cache_dirty_)
                 {
-                    check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_SREGS, &this->sregs_cache_), "KVM_SET_SREGS");
+#if defined(KVM_CAP_SYNC_REGS) && defined(KVM_SYNC_X86_SREGS)
+                    if (this->synchronized_registers_)
+                    {
+                        this->run_->s.regs.sregs = this->sregs_cache_;
+                        this->run_->kvm_dirty_regs |= KVM_SYNC_X86_SREGS;
+                    }
+                    else
+#endif
+                    {
+                        check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_SREGS, &this->sregs_cache_), "KVM_SET_SREGS");
+                        this->kvm_live_cr4_ = this->sregs_cache_.cr4;
+                        this->kvm_live_cr4_valid_ = true;
+                    }
                     this->sregs_cache_dirty_ = false;
                 }
             }
 
-            void invalidate_register_cache()
+            void invalidate_register_cache(const bool sync_from_run = false)
             {
-                this->regs_cache_valid_ = false;
-                this->sregs_cache_valid_ = false;
+#if defined(KVM_CAP_SYNC_REGS) && defined(KVM_SYNC_X86_REGS) && defined(KVM_SYNC_X86_SREGS)
+                if (this->synchronized_registers_)
+                {
+                    // If KVM_RUN returned early (e.g. -EINTR from immediate_exit or a pending signal
+                    // before sync_regs() consumed kvm_dirty_regs), reclaim any unconsumed register sets
+                    // back into the dirty cache so subsequent KVM_GET_REGS/KVM_GET_SREGS reads cannot
+                    // clobber them with stale kernel state from a previously scheduled thread.
+                    const auto unconsumed_dirty = this->run_->kvm_dirty_regs;
+                    if ((unconsumed_dirty & KVM_SYNC_X86_REGS) != 0)
+                    {
+                        this->regs_cache_ = this->run_->s.regs.regs;
+                        this->regs_cache_valid_ = true;
+                        this->regs_cache_dirty_ = true;
+                        this->run_->kvm_dirty_regs &= ~KVM_SYNC_X86_REGS;
+                    }
+                    if ((unconsumed_dirty & KVM_SYNC_X86_SREGS) != 0)
+                    {
+                        this->sregs_cache_ = this->run_->s.regs.sregs;
+                        this->sregs_cache_valid_ = true;
+                        this->sregs_cache_dirty_ = true;
+                        this->kvm_live_cr4_valid_ = false;
+                        this->run_->kvm_dirty_regs &= ~KVM_SYNC_X86_SREGS;
+                    }
+
+                    if (sync_from_run)
+                    {
+                        if (!this->regs_cache_dirty_)
+                        {
+                            if ((this->run_->kvm_valid_regs & KVM_SYNC_X86_REGS) != 0)
+                            {
+                                this->regs_cache_ = this->run_->s.regs.regs;
+                                this->regs_cache_valid_ = true;
+                            }
+                            else
+                            {
+                                this->regs_cache_valid_ = false;
+                            }
+                        }
+
+                        if (!this->sregs_cache_dirty_)
+                        {
+                            if ((this->run_->kvm_valid_regs & KVM_SYNC_X86_SREGS) != 0)
+                            {
+                                this->sregs_cache_ = this->run_->s.regs.sregs;
+                                this->sregs_cache_valid_ = true;
+                                this->kvm_live_cr4_ = this->sregs_cache_.cr4;
+                                this->kvm_live_cr4_valid_ = true;
+                            }
+                            else
+                            {
+                                this->sregs_cache_valid_ = false;
+                                this->kvm_live_cr4_valid_ = false;
+                            }
+                        }
+                        return;
+                    }
+                }
+#else
+                (void)sync_from_run;
+#endif
+                if (!this->regs_cache_dirty_)
+                {
+                    this->regs_cache_valid_ = false;
+                }
+                if (!this->sregs_cache_dirty_)
+                {
+                    this->sregs_cache_valid_ = false;
+                    this->kvm_live_cr4_valid_ = false;
+                }
+            }
+
+            void prepare_compat_entry_trampoline()
+            {
+                if (this->iretq_trampoline_ == 0 || this->exception_stack_page_ == 0)
+                {
+                    return;
+                }
+
+                auto sregs = this->get_sregs();
+                if (sregs.gdt.base == 0 || !is_compat_code_selector(sregs.cs.selector))
+                {
+                    return;
+                }
+
+                auto regs = this->get_regs();
+                const auto frame_address = this->exception_stack_page_ + page_size - sizeof(detail::exception_frame);
+                const detail::exception_frame frame{
+                    .rip = regs.rip,
+                    .cs = sregs.cs.selector,
+                    .rflags = regs.rflags,
+                    .rsp = regs.rsp,
+                    .ss = sregs.ss.selector,
+                };
+                this->write_memory(frame_address, &frame, sizeof(frame));
+
+                sregs.cs = make_kernel_code_segment();
+                sregs.ss = detail::make_segment(0, false, false);
+                regs.rsp = frame_address;
+                regs.rip = this->iretq_trampoline_;
+                regs.rflags &= ~(uint64_t{1} << 8);
+                this->set_regs(regs);
+                this->set_sregs(sregs);
+            }
+
+            void settle_iretq_trampoline_on_stop()
+            {
+                constexpr uint64_t iretq_trampoline_size = 13;
+                const auto current_rip = this->read_instruction_pointer();
+                if (this->iretq_trampoline_ == 0 || current_rip < this->iretq_trampoline_ ||
+                    current_rip >= this->iretq_trampoline_ + iretq_trampoline_size)
+                {
+                    return;
+                }
+
+                const auto offset = current_rip - this->iretq_trampoline_;
+                auto regs = this->get_regs();
+                auto frame_address = regs.rsp;
+                // Offsets 1..10 lie between `push rax` (0) and `pop rax` (10), so saved rax sits on top.
+                if (offset >= 1 && offset <= 10)
+                {
+                    uint64_t saved_rax = 0;
+                    if (this->try_read_memory(frame_address, &saved_rax, sizeof(saved_rax)))
+                    {
+                        regs.rax = saved_rax;
+                        frame_address += sizeof(uint64_t);
+                    }
+                }
+
+                detail::exception_frame frame{};
+                if (!this->try_read_memory(frame_address, &frame, sizeof(frame)))
+                {
+                    return;
+                }
+
+                auto sregs = this->get_sregs();
+                regs.rip = frame.rip;
+                regs.rsp = frame.rsp;
+                regs.rflags = frame.rflags;
+                const auto frame_cs = static_cast<uint16_t>(frame.cs);
+                const auto frame_ss = static_cast<uint16_t>(frame.ss);
+                sregs.cs = frame_cs == kernel_code_selector ? make_kernel_code_segment()
+                                                            : detail::make_segment(frame_cs, true, (frame_cs & 3u) == 3u);
+                sregs.ss = detail::make_segment(frame_ss, false, (frame_ss & 3u) == 3u);
+                sregs.ds = detail::make_segment(0x2B, false, true);
+                sregs.es = detail::make_segment(0x2B, false, true);
+                this->set_regs(regs);
+                this->set_sregs(sregs);
+                this->compat_entry_pending_ = is_compat_code_selector(sregs.cs.selector);
             }
 
             kvm_fpu get_fpu() const
@@ -2568,6 +2910,12 @@ namespace sogen::kvm
             mutable bool sregs_cache_valid_ = false;
             bool regs_cache_dirty_ = false;
             bool sregs_cache_dirty_ = false;
+            bool synchronized_registers_ = false;
+            mutable uint64_t kvm_live_cr4_ = 0;
+            mutable bool kvm_live_cr4_valid_ = false;
+            bool tlb_flush_needed_ = false;
+            bool vcpu_events_may_be_dirty_ = true;
+            bool compat_entry_pending_ = false;
 
             struct installed_memslot
             {
@@ -2595,6 +2943,7 @@ namespace sogen::kvm
             uint64_t next_internal_virtual_address_ = internal_virtual_memory_base;
             std::atomic_bool stop_requested_ = false;
             std::atomic_bool run_active_ = false;
+            std::atomic_bool kick_sent_ = false;
             std::atomic<pthread_t> vcpu_thread_{};
             int kick_signal_ = 0;
             uint64_t syscall_hook_page_ = 0;
@@ -2608,7 +2957,7 @@ namespace sogen::kvm
             std::unordered_map<emulator_hook*, instruction_hook_entry> instruction_hooks_{};
             std::unordered_map<emulator_hook*, basic_block_hook_callback> basic_block_hooks_{};
             std::unordered_map<emulator_hook*, interrupt_hook_callback> interrupt_hooks_{};
-            std::unordered_map<emulator_hook*, memory_violation_hook_callback> memory_violation_hooks_{};
+            std::vector<std::pair<emulator_hook*, memory_violation_hook_callback>> memory_violation_hooks_{};
             std::unordered_map<emulator_hook*, execution_hook_entry> memory_execution_hooks_{};
             std::unordered_map<emulator_hook*, memory_access_hook_entry> memory_read_hooks_{};
             std::unordered_map<emulator_hook*, memory_access_hook_entry> memory_write_hooks_{};

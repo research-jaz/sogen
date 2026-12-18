@@ -6,9 +6,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1468,5 +1470,233 @@ namespace sogen::test
             machine->start();
             EXPECT_EQ(machine->read_memory<uint64_t>(base + 0xFFC), 57u);
         }
+    }
+
+    TEST_F(X8664BackendTest, CompatModeExceptionStopDoesNotRunPastIretqTrampoline)
+    {
+        if (machine->get_name() != "Linux KVM")
+        {
+            GTEST_SKIP() << "Backend does not use the KVM compat exception trampoline";
+        }
+
+        const uint64_t gdt_address = data_address;
+        std::array<uint64_t, 16> gdt{};
+        gdt[1] = 0x00AF9B000000FFFFull;
+        gdt[2] = 0x00CF93000000FFFFull;
+        gdt[4] = 0x00CFFB000000FFFFull;
+        gdt[5] = 0x00CFF3000000FFFFull;
+        gdt[6] = 0x00AFFB000000FFFFull;
+        machine->write_memory(gdt_address, gdt.data(), sizeof(gdt));
+        machine->load_gdt(gdt_address, sizeof(gdt) - 1);
+
+        const uint64_t code32 = base_address + 0x100000;
+        const uint64_t code64 = base_address + 0x104000;
+        const uint64_t stack32 = base_address + 0x108000;
+        const uint64_t stack64 = base_address + 0x10C000;
+        ASSERT_TRUE(memory.allocate_memory(code32, 0x1000, memory_permission::read_exec));
+        ASSERT_TRUE(memory.allocate_memory(code64, 0x1000, memory_permission::read_exec));
+        ASSERT_TRUE(memory.allocate_memory(stack32, 0x1000, memory_permission::read_write));
+        ASSERT_TRUE(memory.allocate_memory(stack64, 0x1000, memory_permission::read_write));
+
+        // 32-bit compat code: xor ecx, ecx; mov eax, [ecx] -> triggers #PF.
+        const std::array<uint8_t, 4> prog32{0x31, 0xC9, 0x8B, 0x01};
+        machine->write_memory(code32, prog32.data(), prog32.size());
+
+        // 64-bit exception handler: mov eax, 0x36; syscall.
+        const std::array<uint8_t, 7> prog64{0xB8, 0x36, 0x00, 0x00, 0x00, 0x0F, 0x05};
+        machine->write_memory(code64, prog64.data(), prog64.size());
+
+        bool saw_fault = false;
+        bool saw_unexpected_fault = false;
+        auto* fault_hook = machine->hook_memory_violation([&](cpu_interface&, uint64_t, size_t, memory_operation, memory_violation_type) {
+            if (!saw_fault)
+            {
+                saw_fault = true;
+                machine->reg<uint16_t>(x86_register::cs, 0x33);
+                machine->reg<uint16_t>(x86_register::ss, 0x2B);
+                machine->reg(x86_register::rip, code64);
+                machine->reg(x86_register::rsp, stack64 + 0x800);
+                machine->stop();
+                return memory_violation_continuation::resume;
+            }
+            saw_unexpected_fault = true;
+            machine->stop();
+            return memory_violation_continuation::resume;
+        });
+
+        size_t syscalls = 0;
+        uint64_t syscall_rax = 0;
+        auto* sys_hook = machine->hook_instruction(x86_hookable_instructions::syscall, [&](cpu_interface&, uint64_t) {
+            ++syscalls;
+            syscall_rax = machine->reg<uint64_t>(x86_register::rax);
+            machine->stop();
+            return instruction_hook_continuation::skip_instruction;
+        });
+
+        machine->reg<uint16_t>(x86_register::cs, 0x23);
+        machine->reg<uint16_t>(x86_register::ss, 0x2B);
+        machine->reg<uint16_t>(x86_register::ds, 0x2B);
+        machine->reg<uint16_t>(x86_register::es, 0x2B);
+        machine->reg(x86_register::rip, code32);
+        machine->reg(x86_register::rsp, stack32 + 0x800);
+
+        machine->start();
+        EXPECT_TRUE(saw_fault);
+        EXPECT_FALSE(saw_unexpected_fault);
+        EXPECT_EQ(syscalls, 0u);
+        EXPECT_EQ(machine->reg<uint16_t>(x86_register::cs), 0x33u);
+        EXPECT_EQ(machine->read_instruction_pointer(), code64);
+
+        machine->start();
+        EXPECT_FALSE(saw_unexpected_fault);
+        EXPECT_EQ(syscalls, 1u);
+        EXPECT_EQ(syscall_rax, 0x36u);
+
+        machine->delete_hook(sys_hook);
+        machine->delete_hook(fault_hook);
+    }
+
+    TEST_F(X8664BackendTest, KvmNxProtectionAndLifoViolationHooks)
+    {
+        if (machine->get_name() != "Linux KVM")
+        {
+            GTEST_SKIP() << "KVM-specific NX and LIFO violation hook test";
+        }
+
+        const uint64_t gdt_address = data_address;
+        std::array<uint64_t, 16> gdt{};
+        gdt[1] = 0x00AF9B000000FFFFull;
+        gdt[2] = 0x00CF93000000FFFFull;
+        gdt[4] = 0x00CFFB000000FFFFull;
+        gdt[5] = 0x00CFF3000000FFFFull;
+        gdt[6] = 0x00AFFB000000FFFFull;
+        machine->write_memory(gdt_address, gdt.data(), sizeof(gdt));
+        machine->load_gdt(gdt_address, sizeof(gdt) - 1);
+
+        const uint64_t mod_a = base_address + 0x100000;
+        const uint64_t mod_b = base_address + 0x110000;
+        ASSERT_TRUE(memory.allocate_memory(mod_a, 0x1000, memory_permission::read_exec));
+        ASSERT_TRUE(memory.allocate_memory(mod_b, 0x1000, memory_permission::read_exec));
+
+        // mod_a: call r8; call r8; syscall
+        constexpr std::array<uint8_t, 8> code_a{0x41, 0xFF, 0xD0, 0x41, 0xFF, 0xD0, 0x0F, 0x05};
+        // mod_b: inc eax; ret
+        constexpr std::array<uint8_t, 3> code_b{0xFF, 0xC0, 0xC3};
+        machine->write_memory(mod_a, code_a.data(), code_a.size());
+        machine->write_memory(mod_b, code_b.data(), code_b.size());
+
+        ASSERT_TRUE(memory.protect_memory(mod_b, 0x1000, memory_permission::read));
+
+        bool hit_syscall = false;
+        auto* const sys_hook = machine->hook_instruction(x86_hookable_instructions::syscall, [&](cpu_interface&, uint64_t) {
+            hit_syscall = true;
+            machine->stop();
+            return instruction_hook_continuation::skip_instruction;
+        });
+
+        size_t fallback_hits = 0;
+        auto* const fallback_hook =
+            machine->hook_memory_violation([&](cpu_interface&, uint64_t, size_t, memory_operation, memory_violation_type) {
+                ++fallback_hits;
+                machine->stop();
+                return memory_violation_continuation::resume;
+            });
+
+        size_t probe_hits = 0;
+        auto* const probe_hook = machine->hook_memory_violation(
+            [&](cpu_interface&, const uint64_t address, size_t, const memory_operation operation, const memory_violation_type type) {
+                if (operation == memory_operation::exec && type == memory_violation_type::protection && address >= mod_b &&
+                    address < mod_b + 0x1000)
+                {
+                    ++probe_hits;
+                    EXPECT_TRUE(memory.protect_memory(mod_b, 0x1000, memory_permission::read_exec));
+                    return memory_violation_continuation::restart;
+                }
+                return memory_violation_continuation::stop;
+            });
+
+        machine->reg<uint64_t>(x86_register::rax, 0);
+        machine->reg<uint64_t>(x86_register::r8, mod_b);
+        machine->reg<uint64_t>(x86_register::rip, mod_a);
+        machine->start();
+
+        EXPECT_TRUE(hit_syscall);
+        EXPECT_EQ(fallback_hits, 0u);
+        EXPECT_EQ(probe_hits, 1u);
+        EXPECT_EQ(machine->reg<uint64_t>(x86_register::rax), 2u);
+
+        machine->delete_hook(probe_hook);
+        machine->delete_hook(fallback_hook);
+        machine->delete_hook(sys_hook);
+    }
+
+    TEST_F(X8664BackendTest, PreemptionBeforeKvmRunPreservesRestoredThreadRegisters)
+    {
+        if (!machine->is_stop_thread_safe())
+        {
+            GTEST_SKIP() << "Backend does not support thread-safe stop";
+        }
+
+        const uint64_t code_a = base_address + 0x100000;
+        const uint64_t code_b = base_address + 0x104000;
+        const uint64_t stack_a = base_address + 0x108000;
+        const uint64_t stack_b = base_address + 0x10C000;
+        ASSERT_TRUE(memory.allocate_memory(code_a, 0x1000, memory_permission::read_exec));
+        ASSERT_TRUE(memory.allocate_memory(code_b, 0x1000, memory_permission::read_exec));
+        ASSERT_TRUE(memory.allocate_memory(stack_a, 0x1000, memory_permission::read_write));
+        ASSERT_TRUE(memory.allocate_memory(stack_b, 0x1000, memory_permission::read_write));
+
+        constexpr std::array<uint8_t, 2> spin{0xEB, 0xFE};
+        machine->write_memory(code_a, spin.data(), spin.size());
+        machine->write_memory(code_b, spin.data(), spin.size());
+
+        const uint64_t rsp_a = stack_a + 0x800;
+        const uint64_t rsp_b = stack_b + 0x800;
+        constexpr uint64_t rbx_a = 0xAAAAAAAAAAAAAAAAull;
+        constexpr uint64_t rbx_b = 0xBBBBBBBBBBBBBBBBull;
+        constexpr uint64_t gs_a = 0x11110000ull;
+        constexpr uint64_t gs_b = 0x22220000ull;
+
+        machine->reg<uint64_t>(x86_register::rip, code_a);
+        machine->reg<uint64_t>(x86_register::rsp, rsp_a);
+        machine->reg<uint64_t>(x86_register::rbx, rbx_a);
+        machine->set_segment_base(x86_register::gs, gs_a);
+        auto saved_a = machine->save_registers();
+
+        machine->reg<uint64_t>(x86_register::rip, code_b);
+        machine->reg<uint64_t>(x86_register::rsp, rsp_b);
+        machine->reg<uint64_t>(x86_register::rbx, rbx_b);
+        machine->set_segment_base(x86_register::gs, gs_b);
+        auto saved_b = machine->save_registers();
+
+        std::atomic_bool stop_kicker{false};
+        std::jthread kicker([&](const std::stop_token& token) {
+            while (!token.stop_requested() && !stop_kicker.load(std::memory_order_relaxed))
+            {
+                machine->stop();
+                std::this_thread::yield();
+            }
+        });
+
+        for (int i = 0; i < 400; ++i)
+        {
+            const bool run_a = (i & 1) == 0;
+            auto& current = run_a ? saved_a : saved_b;
+            const uint64_t expected_rip = run_a ? code_a : code_b;
+            const uint64_t expected_rsp = run_a ? rsp_a : rsp_b;
+            const uint64_t expected_rbx = run_a ? rbx_a : rbx_b;
+            const uint64_t expected_gs = run_a ? gs_a : gs_b;
+
+            machine->restore_registers(current);
+            machine->start();
+
+            ASSERT_EQ(machine->read_instruction_pointer(), expected_rip) << "iter " << i;
+            ASSERT_EQ(machine->reg<uint64_t>(x86_register::rsp), expected_rsp) << "iter " << i;
+            ASSERT_EQ(machine->reg<uint64_t>(x86_register::rbx), expected_rbx) << "iter " << i;
+            ASSERT_EQ(machine->get_segment_base(x86_register::gs), expected_gs) << "iter " << i;
+            current = machine->save_registers();
+        }
+
+        stop_kicker.store(true, std::memory_order_relaxed);
     }
 }
