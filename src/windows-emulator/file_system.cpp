@@ -334,6 +334,18 @@ namespace sogen
         return resolved && allows_writes(resolved->mode);
     }
 
+    bool file_system::is_explicit_mount(const windows_path& path) const
+    {
+        return this->mounts_.contains(path.lexically_normal());
+    }
+
+    bool file_system::is_copy_on_write_entry(const windows_path& path) const
+    {
+        const auto resolved = this->resolve(path);
+        const auto* provider = resolved ? dynamic_cast<const layered_provider*>(resolved->provider) : nullptr;
+        return provider != nullptr && provider->has_upper_entry(resolved->relative);
+    }
+
     open_result file_system::open(const windows_path& path, const std::u16string& mode)
     {
         const auto resolved = this->resolve(path);
@@ -375,6 +387,45 @@ namespace sogen
         }
 
         return resolved->provider->create_directory(resolved->relative);
+    }
+
+    NTSTATUS file_system::create_directories(const windows_path& path)
+    {
+        std::vector<windows_path> missing{};
+        auto current = path;
+
+        while (true)
+        {
+            if (const auto existing = this->stat(current))
+            {
+                if (!is_directory(*existing))
+                {
+                    return STATUS_OBJECT_PATH_NOT_FOUND;
+                }
+
+                break;
+            }
+
+            if (current.depth() == 0)
+            {
+                return STATUS_OBJECT_PATH_NOT_FOUND;
+            }
+
+            missing.push_back(current);
+            current = current.parent();
+        }
+
+        std::ranges::reverse(missing);
+        for (const auto& directory : missing)
+        {
+            const auto status = this->create_directory(directory);
+            if (status != STATUS_SUCCESS && status != STATUS_OBJECT_NAME_COLLISION)
+            {
+                return status;
+            }
+        }
+
+        return STATUS_SUCCESS;
     }
 
     NTSTATUS file_system::rename(const windows_path& from, const windows_path& to)

@@ -3,7 +3,9 @@
 #include "../emulator_utils.hpp"
 #include "../file_system.hpp"
 
+#include <utils/finally.hpp>
 #include <utils/string.hpp>
+#include <limits>
 
 namespace sogen
 {
@@ -26,6 +28,73 @@ namespace sogen
             {
                 throw std::runtime_error(path.string() + " was saved " + std::string(saved_state) + ", but its mount is not writable now");
             }
+        }
+
+        struct file_snapshot_identity
+        {
+            uint32_t device{};
+            uint32_t mode{};
+            uint64_t inode{};
+            int64_t size{};
+            int64_t modified_seconds{};
+            int64_t modified_nanoseconds{};
+
+            static file_snapshot_identity from(const struct compat_stat& stat)
+            {
+                return {
+                    .device = stat.st_dev,
+                    .mode = stat.st_mode,
+                    .inode = stat.st_ino,
+                    .size = stat.st_size,
+                    .modified_seconds = static_cast<int64_t>(stat.st_mtimespec.tv_sec),
+                    .modified_nanoseconds = static_cast<int64_t>(stat.st_mtimespec.tv_nsec),
+                };
+            }
+
+            bool matches(const struct compat_stat& stat) const
+            {
+                return *this == from(stat);
+            }
+
+            bool operator==(const file_snapshot_identity&) const = default;
+
+            void serialize(utils::buffer_serializer& buffer) const
+            {
+                buffer.write(this->device);
+                buffer.write(this->mode);
+                buffer.write(this->inode);
+                buffer.write(this->size);
+                buffer.write(this->modified_seconds);
+                buffer.write(this->modified_nanoseconds);
+            }
+
+            void deserialize(utils::buffer_deserializer& buffer)
+            {
+                buffer.read(this->device);
+                buffer.read(this->mode);
+                buffer.read(this->inode);
+                buffer.read(this->size);
+                buffer.read(this->modified_seconds);
+                buffer.read(this->modified_nanoseconds);
+            }
+        };
+
+        file_snapshot_identity snapshot_identity(const file_system& file_sys, const windows_path& path, i_file& file)
+        {
+            const auto open_stat = file.stat();
+            const auto path_stat = file_sys.stat(path);
+            if (!open_stat || !path_stat)
+            {
+                throw std::runtime_error("An open file without a path cannot be restored from a snapshot");
+            }
+
+            const auto identity = file_snapshot_identity::from(*open_stat);
+            if (!identity.matches(*path_stat))
+            {
+                throw std::runtime_error("An open file whose path names a different file cannot be restored from a snapshot");
+            }
+
+            return identity;
         }
     }
 
@@ -171,14 +240,57 @@ namespace sogen
         const auto has_io = this->io_ != nullptr;
         buffer.write(has_io);
 
-        if (has_io)
-        {
-            buffer.write(this->io_->tell());
-        }
-        else
+        if (!has_io)
         {
             buffer.write_optional(this->opened_stat_);
+            return;
         }
+
+        if (is_write_open_mode(this->mode_) && !this->io_->flush())
+        {
+            throw std::runtime_error("Failed to flush an open file for serialization");
+        }
+
+        const auto position = this->io_->tell();
+        if (position < 0)
+        {
+            throw std::runtime_error("Failed to get an open file position for serialization");
+        }
+
+        buffer.write(position);
+        buffer.write(snapshot_identity(*this->file_sys_, this->path_, *this->io_));
+        const auto backing_path = this->file_sys_->translate(this->path_);
+        buffer.write(backing_path ? backing_path->u16string() : std::u16string{});
+
+        const bool preserve_contents = this->file_sys_->is_writable(this->path_) &&
+                                       (this->file_sys_->is_copy_on_write_entry(this->path_) || is_write_open_mode(this->mode_) ||
+                                        this->delete_on_close_ || this->is_delete_pending() || this->rename_target_);
+        buffer.write(preserve_contents);
+        if (!preserve_contents)
+        {
+            return;
+        }
+
+        const auto file_size = this->io_->size();
+        if (file_size < 0 || static_cast<uint64_t>(file_size) > std::numeric_limits<size_t>::max())
+        {
+            throw std::runtime_error("Open file is too large to serialize");
+        }
+
+        const auto restore_position = utils::finally([this, position] {
+            if (!this->io_->seek(position, SEEK_SET))
+            {
+                std::terminate();
+            }
+        });
+        const auto size = static_cast<size_t>(file_size);
+        buffer.write(static_cast<uint64_t>(size));
+        buffer.write_chunked(size, [this](const size_t offset, const std::span<std::byte> chunk) {
+            if (!this->io_->seek(static_cast<int64_t>(offset), SEEK_SET) || this->io_->read(chunk) != chunk.size())
+            {
+                throw std::runtime_error("Failed to read an open file for serialization");
+            }
+        });
     }
 
     void guest_file::deserialize(utils::buffer_deserializer& buffer)
@@ -231,6 +343,14 @@ namespace sogen
         }
 
         const auto position = buffer.read<int64_t>();
+        const auto identity = buffer.read<file_snapshot_identity>();
+        const auto saved_backing_path = std::filesystem::path{buffer.read<std::u16string>()};
+        const auto has_preserved_contents = buffer.read<bool>();
+        const auto preserved_size = has_preserved_contents ? buffer.read<uint64_t>() : 0;
+        if (preserved_size > std::numeric_limits<size_t>::max())
+        {
+            throw std::runtime_error("Serialized open file is too large to restore");
+        }
 
         if (is_write_open_mode(this->mode_))
         {
@@ -238,10 +358,58 @@ namespace sogen
         }
 
         auto result = this->file_sys_->open(this->path_, get_reopen_mode(this->mode_));
-        if (!result.file)
+        const auto current_backing_path = this->file_sys_->translate(this->path_);
+        const bool remapped = this->file_sys_->is_explicit_mount(this->path_) ||
+                              (!saved_backing_path.empty() && current_backing_path && !current_backing_path->empty() &&
+                               saved_backing_path.lexically_normal() != current_backing_path->lexically_normal());
+        const auto restored_stat = result.file ? result.file->stat() : std::nullopt;
+        const bool backing_matches = restored_stat && identity.matches(*restored_stat);
+        const bool restore_contents = !result.file || (!remapped && !backing_matches);
+
+        if (restore_contents && !has_preserved_contents)
         {
-            throw std::runtime_error("Failed to reopen file " + this->path_.string() + ": status 0x" +
-                                     utils::string::to_hex_number(static_cast<uint32_t>(result.status)));
+            if (!result.file)
+            {
+                throw std::runtime_error("Failed to reopen file " + this->path_.string() + ": status 0x" +
+                                         utils::string::to_hex_number(static_cast<uint32_t>(result.status)));
+            }
+
+            throw std::runtime_error("Backing file changed since the snapshot was taken: " + this->path_.string());
+        }
+
+        if (restore_contents)
+        {
+            validate_writable_after_restore(*this->file_sys_, this->path_, "with preserved contents");
+            if (const auto parent = this->path_.parent(); !parent.empty())
+            {
+                (void)this->file_sys_->create_directories(parent);
+            }
+            result = this->file_sys_->open(this->path_, u"wb");
+            if (!result.file)
+            {
+                throw std::runtime_error("Failed to recreate file " + this->path_.string() + ": status 0x" +
+                                         utils::string::to_hex_number(static_cast<uint32_t>(result.status)));
+            }
+
+            buffer.read_chunked(static_cast<size_t>(preserved_size), [&result](const size_t, const std::span<const std::byte> chunk) {
+                if (result.file->write(chunk) != chunk.size())
+                {
+                    throw std::runtime_error("Failed to restore serialized open file contents");
+                }
+            });
+            if (!result.file->flush())
+            {
+                throw std::runtime_error("Failed to flush restored open file contents");
+            }
+            result = this->file_sys_->open(this->path_, get_reopen_mode(this->mode_));
+            if (!result.file)
+            {
+                throw std::runtime_error("Failed to reopen a restored file");
+            }
+        }
+        else if (has_preserved_contents)
+        {
+            buffer.read_chunked(static_cast<size_t>(preserved_size), [](const size_t, const std::span<const std::byte>) {});
         }
 
         if (!result.file->seek(position, SEEK_SET))
