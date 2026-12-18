@@ -197,6 +197,371 @@ namespace sogen
                 return copy_size;
             }
         }
+
+        constexpr uint64_t headless_heap_size = 4ULL * 1024 * 1024 * 1024;
+
+        VkPhysicalDevice make_headless_physical_device_handle(const uint64_t instance_id)
+        {
+            return reinterpret_cast<VkPhysicalDevice>(static_cast<uintptr_t>(instance_id));
+        }
+
+        VkPhysicalDeviceProperties make_headless_physical_device_properties()
+        {
+            VkPhysicalDeviceProperties props{};
+            props.apiVersion = VK_API_VERSION_1_3;
+            props.driverVersion = VK_MAKE_VERSION(1, 0, 0);
+            props.vendorID = 0x1002;
+            props.deviceID = 0x73DF;
+            props.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+            std::strncpy(props.deviceName, "Sogen Headless GPU", sizeof(props.deviceName) - 1);
+            props.pipelineCacheUUID[0] = 0x53;
+            props.pipelineCacheUUID[1] = 0x4F;
+            props.pipelineCacheUUID[2] = 0x47;
+            props.pipelineCacheUUID[3] = 0x4E;
+
+            auto& limits = props.limits;
+            limits.maxImageDimension1D = 16384;
+            limits.maxImageDimension2D = 16384;
+            limits.maxImageDimension3D = 2048;
+            limits.maxImageDimensionCube = 16384;
+            limits.maxImageArrayLayers = 2048;
+            limits.maxTexelBufferElements = 128 * 1024 * 1024;
+            limits.maxUniformBufferRange = 65536;
+            limits.maxStorageBufferRange = 1U << 30;
+            limits.maxPushConstantsSize = 256;
+            limits.maxMemoryAllocationCount = 4096;
+            limits.maxSamplerAllocationCount = 4096;
+            limits.bufferImageGranularity = 1;
+            limits.maxBoundDescriptorSets = 8;
+            limits.maxPerStageDescriptorSamplers = 1024;
+            limits.maxPerStageDescriptorUniformBuffers = 1024;
+            limits.maxPerStageDescriptorStorageBuffers = 1024;
+            limits.maxPerStageDescriptorSampledImages = 1024;
+            limits.maxPerStageDescriptorStorageImages = 1024;
+            limits.maxPerStageDescriptorInputAttachments = 8;
+            limits.maxPerStageResources = 4096;
+            limits.maxDescriptorSetSamplers = 4096;
+            limits.maxDescriptorSetUniformBuffers = 4096;
+            limits.maxDescriptorSetUniformBuffersDynamic = 64;
+            limits.maxDescriptorSetStorageBuffers = 4096;
+            limits.maxDescriptorSetStorageBuffersDynamic = 64;
+            limits.maxDescriptorSetSampledImages = 4096;
+            limits.maxDescriptorSetStorageImages = 4096;
+            limits.maxDescriptorSetInputAttachments = 8;
+            limits.maxVertexInputAttributes = 32;
+            limits.maxVertexInputBindings = 32;
+            limits.maxVertexInputAttributeOffset = 2047;
+            limits.maxVertexInputBindingStride = 2048;
+            limits.maxVertexOutputComponents = 128;
+            limits.maxTessellationGenerationLevel = 64;
+            limits.maxTessellationPatchSize = 32;
+            limits.maxTessellationControlPerVertexInputComponents = 128;
+            limits.maxTessellationControlPerVertexOutputComponents = 128;
+            limits.maxTessellationControlPerPatchOutputComponents = 120;
+            limits.maxTessellationControlTotalOutputComponents = 4096;
+            limits.maxTessellationEvaluationInputComponents = 128;
+            limits.maxTessellationEvaluationOutputComponents = 128;
+            limits.maxGeometryShaderInvocations = 32;
+            limits.maxGeometryInputComponents = 128;
+            limits.maxGeometryOutputComponents = 128;
+            limits.maxGeometryOutputVertices = 256;
+            limits.maxGeometryTotalOutputComponents = 1024;
+            limits.maxFragmentInputComponents = 128;
+            limits.maxFragmentOutputAttachments = 8;
+            limits.maxFragmentDualSrcAttachments = 1;
+            limits.maxFragmentCombinedOutputResources = 16;
+            limits.maxComputeSharedMemorySize = 32768;
+            limits.maxComputeWorkGroupCount[0] = 65535;
+            limits.maxComputeWorkGroupCount[1] = 65535;
+            limits.maxComputeWorkGroupCount[2] = 65535;
+            limits.maxComputeWorkGroupInvocations = 1024;
+            limits.maxComputeWorkGroupSize[0] = 1024;
+            limits.maxComputeWorkGroupSize[1] = 1024;
+            limits.maxComputeWorkGroupSize[2] = 64;
+            limits.subPixelPrecisionBits = 8;
+            limits.subTexelPrecisionBits = 8;
+            limits.mipmapPrecisionBits = 8;
+            limits.maxDrawIndexedIndexValue = 0xFFFFFFFFU;
+            limits.maxDrawIndirectCount = 0xFFFFFFFFU;
+            limits.maxSamplerLodBias = 15.0f;
+            limits.maxSamplerAnisotropy = 16.0f;
+            limits.maxViewports = 16;
+            limits.maxViewportDimensions[0] = 16384;
+            limits.maxViewportDimensions[1] = 16384;
+            limits.viewportBoundsRange[0] = -32768.0f;
+            limits.viewportBoundsRange[1] = 32767.0f;
+            limits.viewportSubPixelBits = 8;
+            limits.minMemoryMapAlignment = 64;
+            limits.minTexelBufferOffsetAlignment = 16;
+            limits.minUniformBufferOffsetAlignment = 256;
+            limits.minStorageBufferOffsetAlignment = 16;
+            limits.minTexelOffset = -8;
+            limits.maxTexelOffset = 7;
+            limits.minTexelGatherOffset = -32;
+            limits.maxTexelGatherOffset = 31;
+            limits.minInterpolationOffset = -0.5f;
+            limits.maxInterpolationOffset = 0.5f;
+            limits.subPixelInterpolationOffsetBits = 4;
+            limits.maxFramebufferWidth = 16384;
+            limits.maxFramebufferHeight = 16384;
+            limits.maxFramebufferLayers = 2048;
+            constexpr VkSampleCountFlags sample_counts =
+                VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT;
+            limits.framebufferColorSampleCounts = sample_counts;
+            limits.framebufferDepthSampleCounts = sample_counts;
+            limits.framebufferStencilSampleCounts = sample_counts;
+            limits.framebufferNoAttachmentsSampleCounts = sample_counts;
+            limits.maxColorAttachments = 8;
+            limits.sampledImageColorSampleCounts = sample_counts;
+            limits.sampledImageIntegerSampleCounts = sample_counts;
+            limits.sampledImageDepthSampleCounts = sample_counts;
+            limits.sampledImageStencilSampleCounts = sample_counts;
+            limits.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+            limits.maxSampleMaskWords = 1;
+            limits.timestampComputeAndGraphics = VK_TRUE;
+            limits.timestampPeriod = 1.0f;
+            limits.maxClipDistances = 8;
+            limits.maxCullDistances = 8;
+            limits.maxCombinedClipAndCullDistances = 8;
+            limits.discreteQueuePriorities = 2;
+            limits.pointSizeRange[0] = 1.0f;
+            limits.pointSizeRange[1] = 64.0f;
+            limits.lineWidthRange[0] = 1.0f;
+            limits.lineWidthRange[1] = 8.0f;
+            limits.pointSizeGranularity = 0.125f;
+            limits.lineWidthGranularity = 0.125f;
+            limits.strictLines = VK_TRUE;
+            limits.standardSampleLocations = VK_TRUE;
+            limits.optimalBufferCopyOffsetAlignment = 1;
+            limits.optimalBufferCopyRowPitchAlignment = 1;
+            limits.nonCoherentAtomSize = 64;
+            return props;
+        }
+
+        const std::vector<VkExtensionProperties>& headless_device_extensions()
+        {
+            static const std::vector<VkExtensionProperties> extensions = [] {
+                constexpr std::array<const char*, 56> names{
+                    "VK_KHR_swapchain",
+                    "VK_KHR_maintenance5",
+                    "VK_KHR_maintenance6",
+                    "VK_KHR_maintenance7",
+                    "VK_KHR_maintenance8",
+                    "VK_KHR_maintenance9",
+                    "VK_KHR_load_store_op_none",
+                    "VK_KHR_driver_properties",
+                    "VK_KHR_dynamic_rendering",
+                    "VK_KHR_dynamic_rendering_local_read",
+                    "VK_KHR_synchronization2",
+                    "VK_KHR_timeline_semaphore",
+                    "VK_KHR_depth_stencil_resolve",
+                    "VK_KHR_create_renderpass2",
+                    "VK_KHR_separate_depth_stencil_layouts",
+                    "VK_KHR_shader_float_controls",
+                    "VK_KHR_shader_float_controls2",
+                    "VK_KHR_spirv_1_4",
+                    "VK_KHR_shader_draw_parameters",
+                    "VK_KHR_draw_indirect_count",
+                    "VK_KHR_sampler_mirror_clamp_to_edge",
+                    "VK_KHR_image_format_list",
+                    "VK_KHR_uniform_buffer_standard_layout",
+                    "VK_KHR_buffer_device_address",
+                    "VK_KHR_vulkan_memory_model",
+                    "VK_KHR_shader_subgroup_extended_types",
+                    "VK_KHR_shader_subgroup_uniform_control_flow",
+                    "VK_KHR_push_descriptor",
+                    "VK_KHR_pipeline_library",
+                    "VK_KHR_unified_image_layouts",
+                    "VK_EXT_custom_border_color",
+                    "VK_EXT_border_color_swizzle",
+                    "VK_EXT_depth_clip_enable",
+                    "VK_EXT_depth_bias_control",
+                    "VK_EXT_extended_dynamic_state",
+                    "VK_EXT_extended_dynamic_state2",
+                    "VK_EXT_extended_dynamic_state3",
+                    "VK_EXT_robustness2",
+                    "VK_EXT_transform_feedback",
+                    "VK_EXT_vertex_attribute_divisor",
+                    "VK_EXT_memory_budget",
+                    "VK_EXT_4444_formats",
+                    "VK_EXT_non_seamless_cube_map",
+                    "VK_EXT_color_write_enable",
+                    "VK_EXT_scalar_block_layout",
+                    "VK_EXT_host_query_reset",
+                    "VK_EXT_descriptor_indexing",
+                    "VK_EXT_sampler_filter_minmax",
+                    "VK_EXT_shader_viewport_index_layer",
+                    "VK_EXT_conservative_rasterization",
+                    "VK_EXT_line_rasterization",
+                    "VK_EXT_provoking_vertex",
+                    "VK_EXT_shader_stencil_export",
+                    "VK_EXT_attachment_feedback_loop_layout",
+                    "VK_EXT_dynamic_rendering_unused_attachments",
+                    "VK_EXT_mutable_descriptor_type",
+                };
+                std::vector<VkExtensionProperties> list;
+                list.reserve(names.size());
+                for (const char* name : names)
+                {
+                    VkExtensionProperties ext{};
+                    std::strncpy(ext.extensionName, name, sizeof(ext.extensionName) - 1);
+                    ext.specVersion = 1;
+                    list.push_back(ext);
+                }
+                return list;
+            }();
+            return extensions;
+        }
+
+        void fill_headless_features(VkPhysicalDeviceFeatures2& features2, std::vector<std::vector<std::byte>>& chained)
+        {
+            auto* base_bools = reinterpret_cast<VkBool32*>(&features2.features);
+            constexpr size_t base_count = sizeof(VkPhysicalDeviceFeatures) / sizeof(VkBool32);
+            std::fill_n(base_bools, base_count, VK_TRUE);
+            features2.features.sparseBinding = VK_FALSE;
+            features2.features.sparseResidencyBuffer = VK_FALSE;
+            features2.features.sparseResidencyImage2D = VK_FALSE;
+            features2.features.sparseResidencyImage3D = VK_FALSE;
+            features2.features.sparseResidency2Samples = VK_FALSE;
+            features2.features.sparseResidency4Samples = VK_FALSE;
+            features2.features.sparseResidency8Samples = VK_FALSE;
+            features2.features.sparseResidency16Samples = VK_FALSE;
+            features2.features.sparseResidencyAliased = VK_FALSE;
+
+            for (auto& buffer : chained)
+            {
+                if (buffer.size() <= gpu_bridge::feature_chain_header_size)
+                {
+                    continue;
+                }
+                const size_t body_bytes = buffer.size() - gpu_bridge::feature_chain_header_size;
+                auto* bools = reinterpret_cast<VkBool32*>(buffer.data() + gpu_bridge::feature_chain_header_size);
+                std::fill_n(bools, body_bytes / sizeof(VkBool32), VK_TRUE);
+            }
+        }
+
+        void fill_headless_properties2(std::vector<std::vector<std::byte>>& chained)
+        {
+            for (auto& buffer : chained)
+            {
+                const auto type = reinterpret_cast<const VkBaseOutStructure*>(buffer.data())->sType;
+                switch (type)
+                {
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES: {
+                    auto* p = reinterpret_cast<VkPhysicalDeviceVulkan11Properties*>(buffer.data());
+                    p->subgroupSize = 32;
+                    p->subgroupSupportedStages = VK_SHADER_STAGE_ALL;
+                    p->subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+                                                     VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+                    p->maxPerSetDescriptors = 4096;
+                    p->maxMemoryAllocationSize = headless_heap_size;
+                    break;
+                }
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES: {
+                    auto* p = reinterpret_cast<VkPhysicalDeviceVulkan12Properties*>(buffer.data());
+                    p->driverID = VK_DRIVER_ID_MESA_RADV;
+                    std::strncpy(p->driverName, "Sogen Headless", sizeof(p->driverName) - 1);
+                    std::strncpy(p->driverInfo, "Sogen Headless Virtual GPU", sizeof(p->driverInfo) - 1);
+                    p->conformanceVersion = {1, 3, 0, 0};
+                    p->maxUpdateAfterBindDescriptorsInAllPools = 65536;
+                    p->maxPerStageDescriptorUpdateAfterBindSamplers = 4096;
+                    p->maxPerStageDescriptorUpdateAfterBindUniformBuffers = 4096;
+                    p->maxPerStageDescriptorUpdateAfterBindStorageBuffers = 4096;
+                    p->maxPerStageDescriptorUpdateAfterBindSampledImages = 4096;
+                    p->maxPerStageDescriptorUpdateAfterBindStorageImages = 4096;
+                    p->maxPerStageDescriptorUpdateAfterBindInputAttachments = 8;
+                    p->maxPerStageUpdateAfterBindResources = 16384;
+                    p->maxDescriptorSetUpdateAfterBindSamplers = 4096;
+                    p->maxDescriptorSetUpdateAfterBindUniformBuffers = 4096;
+                    p->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic = 64;
+                    p->maxDescriptorSetUpdateAfterBindStorageBuffers = 4096;
+                    p->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic = 64;
+                    p->maxDescriptorSetUpdateAfterBindSampledImages = 4096;
+                    p->maxDescriptorSetUpdateAfterBindStorageImages = 4096;
+                    p->maxDescriptorSetUpdateAfterBindInputAttachments = 8;
+                    p->supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_AVERAGE_BIT;
+                    p->supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+                    p->maxTimelineSemaphoreValueDifference = 0x7FFFFFFFULL;
+                    break;
+                }
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES: {
+                    auto* p = reinterpret_cast<VkPhysicalDeviceVulkan13Properties*>(buffer.data());
+                    p->minSubgroupSize = 32;
+                    p->maxSubgroupSize = 32;
+                    p->maxComputeWorkgroupSubgroups = 32;
+                    p->maxInlineUniformBlockSize = 256;
+                    p->maxPerStageDescriptorInlineUniformBlocks = 16;
+                    p->maxDescriptorSetInlineUniformBlocks = 16;
+                    p->maxBufferSize = headless_heap_size;
+                    break;
+                }
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT: {
+                    auto* p = reinterpret_cast<VkPhysicalDeviceRobustness2PropertiesEXT*>(buffer.data());
+                    p->robustStorageBufferAccessSizeAlignment = 4;
+                    p->robustUniformBufferAccessSizeAlignment = 256;
+                    break;
+                }
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT: {
+                    auto* p = reinterpret_cast<VkPhysicalDeviceCustomBorderColorPropertiesEXT*>(buffer.data());
+                    p->maxCustomBorderColorSamplers = 4096;
+                    break;
+                }
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT: {
+                    auto* p = reinterpret_cast<VkPhysicalDeviceTransformFeedbackPropertiesEXT*>(buffer.data());
+                    p->maxTransformFeedbackStreams = 1;
+                    p->maxTransformFeedbackBuffers = 4;
+                    p->maxTransformFeedbackBufferSize = 1U << 30;
+                    p->maxTransformFeedbackStreamDataSize = 512;
+                    p->maxTransformFeedbackBufferDataSize = 512;
+                    p->maxTransformFeedbackBufferDataStride = 2048;
+                    p->transformFeedbackQueries = VK_TRUE;
+                    p->transformFeedbackDraw = VK_TRUE;
+                    break;
+                }
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES: {
+                    auto* p = reinterpret_cast<VkPhysicalDeviceVertexAttributeDivisorProperties*>(buffer.data());
+                    p->maxVertexAttribDivisor = 0xFFFFFFFFU;
+                    p->supportsNonZeroFirstInstance = VK_TRUE;
+                    break;
+                }
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT: {
+                    auto* p = reinterpret_cast<VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT*>(buffer.data());
+                    p->maxVertexAttribDivisor = 0xFFFFFFFFU;
+                    break;
+                }
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES: {
+                    auto* p = reinterpret_cast<VkPhysicalDeviceMaintenance3Properties*>(buffer.data());
+                    p->maxPerSetDescriptors = 4096;
+                    p->maxMemoryAllocationSize = headless_heap_size;
+                    break;
+                }
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES: {
+                    auto* p = reinterpret_cast<VkPhysicalDeviceMaintenance4Properties*>(buffer.data());
+                    p->maxBufferSize = headless_heap_size;
+                    break;
+                }
+                default:
+                    break;
+                }
+            }
+        }
+
+        bool is_depth_stencil_format(const uint32_t format)
+        {
+            switch (static_cast<VkFormat>(format))
+            {
+            case VK_FORMAT_D16_UNORM:
+            case VK_FORMAT_X8_D24_UNORM_PACK32:
+            case VK_FORMAT_D32_SFLOAT:
+            case VK_FORMAT_S8_UINT:
+            case VK_FORMAT_D16_UNORM_S8_UINT:
+            case VK_FORMAT_D24_UNORM_S8_UINT:
+            case VK_FORMAT_D32_SFLOAT_S8_UINT:
+                return true;
+            default:
+                return false;
+            }
+        }
     }
 
     // A sampler's description holds an optional pair, which is not trivially copyable.
@@ -497,6 +862,7 @@ namespace sogen
 
     struct vulkan_host::impl
     {
+        bool headless{};
         bool loaded{};
         library_handle loader{};
         PFN_vkGetInstanceProcAddr get_instance_proc_addr{};
@@ -4781,14 +5147,23 @@ namespace sogen
         this->impl_->conserve_guest_address_space = conserve;
     }
 
+    void vulkan_host::set_headless(const bool headless)
+    {
+        this->impl_->headless = headless;
+    }
+
     void vulkan_host::load(void* get_instance_proc_addr)
     {
+        if (this->impl_->headless)
+        {
+            return;
+        }
         this->impl_->load(get_instance_proc_addr);
     }
 
     bool vulkan_host::available() const
     {
-        return this->impl_->create_instance != nullptr;
+        return this->impl_->headless || this->impl_->create_instance != nullptr;
     }
 
     int32_t vulkan_host::create_instance(std::span<const std::string> extensions, uint64_t& out_instance)
@@ -4798,6 +5173,16 @@ namespace sogen
         if (!this->available())
         {
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+
+        if (this->impl_->headless)
+        {
+            impl::instance_data data{};
+            data.extensions.assign(extensions.begin(), extensions.end());
+            const uint64_t id = this->impl_->allocate_id();
+            this->impl_->instances.emplace(id, std::move(data));
+            out_instance = id;
+            return VK_SUCCESS;
         }
 
         uint32_t api_version = VK_API_VERSION_1_0;
@@ -5038,7 +5423,30 @@ namespace sogen
         out_count = 0;
 
         const auto it = this->impl_->instances.find(instance);
-        if (it == this->impl_->instances.end() || !it->second.enumerate_physical_devices)
+        if (it == this->impl_->instances.end())
+        {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+
+        if (this->impl_->headless)
+        {
+            const VkPhysicalDevice synthetic = make_headless_physical_device_handle(instance);
+            auto id_it = this->impl_->physical_device_ids.find(synthetic);
+            if (id_it == this->impl_->physical_device_ids.end())
+            {
+                const uint64_t id = this->impl_->allocate_id();
+                this->impl_->physical_devices.emplace(id, impl::physical_device_data{.handle = synthetic, .instance_id = instance});
+                id_it = this->impl_->physical_device_ids.emplace(synthetic, id).first;
+            }
+            out_count = 1;
+            if (!out_devices.empty())
+            {
+                out_devices[0] = id_it->second;
+            }
+            return VK_SUCCESS;
+        }
+
+        if (!it->second.enumerate_physical_devices)
         {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
@@ -5112,18 +5520,25 @@ namespace sogen
             return VK_ERROR_INITIALIZATION_FAILED;
         }
 
-        const auto instance = this->impl_->instances.find(pd->second.instance_id);
-        if (instance == this->impl_->instances.end() || !instance->second.get_physical_device_properties)
-        {
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-
         VkPhysicalDeviceProperties properties{};
-        instance->second.get_physical_device_properties(pd->second.handle, &properties);
-        // The host instance is created for at most Vulkan 1.3, and the shim does not implement the 1.4 core commands.
-        if (properties.apiVersion > VK_MAKE_API_VERSION(0, 1, 3, VK_API_VERSION_PATCH(properties.apiVersion)))
+        if (this->impl_->headless)
         {
-            properties.apiVersion = VK_API_VERSION_1_3;
+            properties = make_headless_physical_device_properties();
+        }
+        else
+        {
+            const auto instance = this->impl_->instances.find(pd->second.instance_id);
+            if (instance == this->impl_->instances.end() || !instance->second.get_physical_device_properties)
+            {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+
+            instance->second.get_physical_device_properties(pd->second.handle, &properties);
+            // The host instance is created for at most Vulkan 1.3, and the shim does not implement the 1.4 core commands.
+            if (properties.apiVersion > VK_MAKE_API_VERSION(0, 1, 3, VK_API_VERSION_PATCH(properties.apiVersion)))
+            {
+                properties.apiVersion = VK_API_VERSION_1_3;
+            }
         }
 
         if (guest_is_32bit)
@@ -5148,6 +5563,33 @@ namespace sogen
         if (pd == this->impl_->physical_devices.end())
         {
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+
+        if (this->impl_->headless)
+        {
+            if (is_depth_stencil_format(format))
+            {
+                constexpr uint32_t ds_flags = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                              VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                                              VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+                out_linear = ds_flags;
+                out_optimal = ds_flags;
+                out_buffer = 0;
+            }
+            else
+            {
+                constexpr uint32_t color_flags = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+                                                 VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+                                                 VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+                                                 VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                                                 VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+                constexpr uint32_t buf_flags = VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT | VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT |
+                                               VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
+                out_linear = color_flags;
+                out_optimal = color_flags;
+                out_buffer = buf_flags;
+            }
+            return VK_SUCCESS;
         }
 
         const auto instance = this->impl_->instances.find(pd->second.instance_id);
@@ -5184,6 +5626,18 @@ namespace sogen
         if (pd == this->impl_->physical_devices.end())
         {
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+
+        if (this->impl_->headless)
+        {
+            out.max_mip_levels = 15;
+            out.max_array_layers = 2048;
+            out.sample_counts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT;
+            out.max_extent_width = 16384;
+            out.max_extent_height = 16384;
+            out.max_extent_depth = 2048;
+            out.max_resource_size = 1ULL << 31;
+            return VK_SUCCESS;
         }
 
         const auto instance = this->impl_->instances.find(pd->second.instance_id);
@@ -5228,6 +5682,26 @@ namespace sogen
         if (pd == this->impl_->physical_devices.end())
         {
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+
+        if (this->impl_->headless)
+        {
+            const gpu_bridge::queue_family_properties family{
+                .queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+                .queue_count = 1,
+                .timestamp_valid_bits = 64,
+                .min_image_transfer_granularity_width = 1,
+                .min_image_transfer_granularity_height = 1,
+                .min_image_transfer_granularity_depth = 1,
+                .optimal_image_transfer_to_queue_families = 0,
+            };
+            out_count = 1;
+            const size_t copy_bytes = std::min(out_size, sizeof(family));
+            if (copy_bytes > 0)
+            {
+                std::memcpy(out, &family, copy_bytes);
+            }
+            return VK_SUCCESS;
         }
 
         const auto instance = this->impl_->instances.find(pd->second.instance_id);
@@ -5306,6 +5780,18 @@ namespace sogen
             return VK_ERROR_INITIALIZATION_FAILED;
         }
 
+        if (this->impl_->headless)
+        {
+            const auto& extensions = headless_device_extensions();
+            out_count = static_cast<uint32_t>(extensions.size());
+            const size_t copy_bytes = std::min(out_size, extensions.size() * sizeof(VkExtensionProperties));
+            if (copy_bytes > 0)
+            {
+                std::memcpy(out, extensions.data(), copy_bytes);
+            }
+            return VK_SUCCESS;
+        }
+
         const auto instance = this->impl_->instances.find(pd->second.instance_id);
         if (instance == this->impl_->instances.end() || !instance->second.enumerate_device_extension_properties)
         {
@@ -5375,6 +5861,10 @@ namespace sogen
         {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+        if (this->impl_->headless)
+        {
+            return VK_SUCCESS;
+        }
         if (!instance->second.get_cooperative_matrix_properties)
         {
             return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -5432,6 +5922,10 @@ namespace sogen
         {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+        if (this->impl_->headless)
+        {
+            return VK_SUCCESS;
+        }
         if (!instance->second.get_fragment_shading_rates)
         {
             return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -5482,6 +5976,10 @@ namespace sogen
         if (instance == this->impl_->instances.end())
         {
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (this->impl_->headless)
+        {
+            return VK_SUCCESS;
         }
         if (!instance->second.get_calibrateable_time_domains)
         {
@@ -5544,7 +6042,7 @@ namespace sogen
         }
 
         const auto instance = this->impl_->instances.find(pd->second.instance_id);
-        if (instance == this->impl_->instances.end() || !instance->second.get_physical_device_features2)
+        if (instance == this->impl_->instances.end() || (!this->impl_->headless && !instance->second.get_physical_device_features2))
         {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
@@ -5582,7 +6080,14 @@ namespace sogen
             tail = base;
         }
 
-        instance->second.get_physical_device_features2(pd->second.handle, &features2);
+        if (this->impl_->headless)
+        {
+            fill_headless_features(features2, chained);
+        }
+        else
+        {
+            instance->second.get_physical_device_features2(pd->second.handle, &features2);
+        }
 
         for (auto& buffer : chained)
         {
@@ -5661,7 +6166,7 @@ namespace sogen
 
         // DXVK's shared D3D8-11 adapter filter requires these five features, which MoltenVK lacks and
         // D3D9 never uses; create_device masks them back out before they reach the driver.
-        if (impl::is_portability_device(instance->second, pd->second))
+        if (!this->impl_->headless && impl::is_portability_device(instance->second, pd->second))
         {
             features2.features.geometryShader = VK_TRUE;
             features2.features.shaderCullDistance = VK_TRUE;
@@ -5739,7 +6244,7 @@ namespace sogen
         }
 
         const auto instance = this->impl_->instances.find(pd->second.instance_id);
-        if (instance == this->impl_->instances.end() || !instance->second.get_physical_device_properties2)
+        if (instance == this->impl_->instances.end() || (!this->impl_->headless && !instance->second.get_physical_device_properties2))
         {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
@@ -5774,7 +6279,14 @@ namespace sogen
             tail = base;
         }
 
-        instance->second.get_physical_device_properties2(pd->second.handle, &properties2);
+        if (this->impl_->headless)
+        {
+            fill_headless_properties2(chained);
+        }
+        else
+        {
+            instance->second.get_physical_device_properties2(pd->second.handle, &properties2);
+        }
 
         for (auto& buffer : chained)
         {
@@ -7417,6 +7929,21 @@ namespace sogen
             return VK_ERROR_INITIALIZATION_FAILED;
         }
 
+        if (this->impl_->headless)
+        {
+            VkPhysicalDeviceMemoryProperties properties{};
+            properties.memoryHeapCount = 2;
+            properties.memoryHeaps[0] = {.size = headless_heap_size, .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+            properties.memoryHeaps[1] = {.size = headless_heap_size, .flags = 0};
+            properties.memoryTypeCount = 2;
+            properties.memoryTypes[0] = {.propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, .heapIndex = 0};
+            properties.memoryTypes[1] = {.propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                                         .heapIndex = 1};
+            std::memcpy(out, &properties, std::min(out_size, sizeof(properties)));
+            return VK_SUCCESS;
+        }
+
         const auto instance = this->impl_->instances.find(pd->second.instance_id);
         if (instance == this->impl_->instances.end() || !instance->second.get_physical_device_memory_properties)
         {
@@ -7437,6 +7964,18 @@ namespace sogen
         if (pd == this->impl_->physical_devices.end())
         {
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+
+        if (this->impl_->headless)
+        {
+            const uint32_t count = std::min(2U, heap_capacity);
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                heap_budget[i] = headless_heap_size;
+                heap_usage[i] = 0;
+            }
+            out_heap_count = count;
+            return VK_SUCCESS;
         }
 
         const auto instance = this->impl_->instances.find(pd->second.instance_id);
@@ -14559,6 +15098,17 @@ namespace sogen
         buffer.write(static_cast<uint64_t>(impl.physical_devices.size()));
         for (const auto& [id, physical_device] : impl.physical_devices)
         {
+            if (impl.headless)
+            {
+                const auto properties = make_headless_physical_device_properties();
+                buffer.write(id);
+                buffer.write(physical_device.instance_id);
+                buffer.write(uint32_t{0});
+                buffer.write(properties.vendorID);
+                buffer.write(properties.deviceID);
+                continue;
+            }
+
             const auto& instance = impl.instances.at(physical_device.instance_id);
             const auto native = enumerate_native_physical_devices(instance.enumerate_physical_devices, instance.handle);
             const auto position = std::ranges::find(native, physical_device.handle);
@@ -15278,6 +15828,19 @@ namespace sogen
             const auto index = buffer.read<uint32_t>();
             const auto vendor_id = buffer.read<uint32_t>();
             const auto device_id = buffer.read<uint32_t>();
+
+            if (impl.headless)
+            {
+                const auto properties = make_headless_physical_device_properties();
+                if (index != 0 || properties.vendorID != vendor_id || properties.deviceID != device_id)
+                {
+                    throw std::runtime_error("The snapshot was taken on a different GPU");
+                }
+                const VkPhysicalDevice synthetic = make_headless_physical_device_handle(instance_id);
+                impl.physical_devices.emplace(id, impl::physical_device_data{.handle = synthetic, .instance_id = instance_id});
+                impl.physical_device_ids.emplace(synthetic, id);
+                continue;
+            }
 
             const auto& instance = impl.instances.at(instance_id);
             const auto native = enumerate_native_physical_devices(instance.enumerate_physical_devices, instance.handle);

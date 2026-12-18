@@ -287,4 +287,128 @@ namespace sogen::test
         restored.destroy_device(device);
         restored.destroy_instance(instance);
     }
+
+    TEST(VulkanHostSnapshotTest, HeadlessModeEnumeratesAndRoundTripsWithoutHostDriver)
+    {
+        utils::buffer_serializer snapshot{};
+        uint64_t instance = 0;
+        uint64_t physical_device = 0;
+
+        {
+            vulkan_host host{};
+            host.set_headless(true);
+            host.load(nullptr);
+            ASSERT_TRUE(host.available());
+
+            ASSERT_EQ(host.create_instance({}, instance), VK_SUCCESS);
+            ASSERT_NE(instance, 0u);
+
+            uint32_t device_count = 0;
+            ASSERT_EQ(host.enumerate_physical_devices(instance, {}, device_count), VK_SUCCESS);
+            ASSERT_EQ(device_count, 1u);
+
+            std::array<uint64_t, 1> devices{};
+            ASSERT_EQ(host.enumerate_physical_devices(instance, devices, device_count), VK_SUCCESS);
+            ASSERT_EQ(device_count, 1u);
+            physical_device = devices[0];
+            ASSERT_NE(physical_device, 0u);
+
+            VkPhysicalDeviceProperties props{};
+            ASSERT_EQ(host.get_physical_device_properties(physical_device, &props, sizeof(props), false), VK_SUCCESS);
+            EXPECT_GE(props.apiVersion, VK_API_VERSION_1_3);
+            EXPECT_EQ(props.deviceType, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+
+            std::array<std::byte, sizeof(VkPhysicalDeviceProperties)> wow64_props{};
+            ASSERT_EQ(host.get_physical_device_properties(physical_device, wow64_props.data(), wow64_props.size(), true), VK_SUCCESS);
+
+            uint32_t ext_count = 0;
+            ASSERT_EQ(host.enumerate_device_extension_properties(physical_device, nullptr, 0, ext_count), VK_SUCCESS);
+            ASSERT_GT(ext_count, 0u);
+            std::vector<VkExtensionProperties> exts(ext_count);
+            ASSERT_EQ(host.enumerate_device_extension_properties(physical_device, exts.data(), exts.size() * sizeof(VkExtensionProperties),
+                                                                 ext_count),
+                      VK_SUCCESS);
+            const auto has_ext = [&](const char* name) {
+                return std::ranges::any_of(exts,
+                                           [&](const VkExtensionProperties& ext) { return std::strcmp(ext.extensionName, name) == 0; });
+            };
+            EXPECT_TRUE(has_ext("VK_KHR_swapchain"));
+            EXPECT_TRUE(has_ext("VK_KHR_load_store_op_none"));
+            EXPECT_TRUE(has_ext("VK_KHR_maintenance6"));
+
+            const std::array feature_requests{
+                gpu_bridge::feature_chain_record{
+                    .s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                    .body_size = static_cast<uint32_t>(gpu_bridge::feature_body_size(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)),
+                },
+                gpu_bridge::feature_chain_record{
+                    .s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+                    .body_size =
+                        static_cast<uint32_t>(gpu_bridge::feature_body_size(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)),
+                },
+            };
+            std::vector<std::byte> feature_blob{};
+            ASSERT_EQ(host.get_physical_device_features2(physical_device, feature_requests.data(),
+                                                         feature_requests.size() * sizeof(gpu_bridge::feature_chain_record),
+                                                         static_cast<uint32_t>(feature_requests.size()), false, feature_blob),
+                      VK_SUCCESS);
+            EXPECT_FALSE(feature_blob.empty());
+
+            const std::array prop_requests{
+                gpu_bridge::feature_chain_record{
+                    .s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES,
+                    .body_size =
+                        static_cast<uint32_t>(gpu_bridge::property_body_size(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES)),
+                },
+            };
+            std::vector<std::byte> prop_blob{};
+            ASSERT_EQ(host.get_physical_device_properties2(physical_device, prop_requests.data(),
+                                                           prop_requests.size() * sizeof(gpu_bridge::feature_chain_record),
+                                                           static_cast<uint32_t>(prop_requests.size()), prop_blob),
+                      VK_SUCCESS);
+            EXPECT_FALSE(prop_blob.empty());
+
+            gpu_bridge::queue_family_properties queue_family{};
+            uint32_t queue_count = 0;
+            ASSERT_EQ(host.get_queue_family_properties(physical_device, false, &queue_family, sizeof(queue_family), queue_count),
+                      VK_SUCCESS);
+            EXPECT_EQ(queue_count, 1u);
+            EXPECT_NE(queue_family.queue_flags & VK_QUEUE_GRAPHICS_BIT, 0u);
+
+            VkPhysicalDeviceMemoryProperties mem_props{};
+            ASSERT_EQ(host.get_physical_device_memory_properties(physical_device, &mem_props, sizeof(mem_props)), VK_SUCCESS);
+            EXPECT_GE(mem_props.memoryHeapCount, 2u);
+            EXPECT_GE(mem_props.memoryTypeCount, 2u);
+
+            std::array<uint64_t, 4> budget{};
+            std::array<uint64_t, 4> usage{};
+            uint32_t heap_count = 0;
+            ASSERT_EQ(host.get_physical_device_memory_budget(physical_device, budget.data(), usage.data(),
+                                                             static_cast<uint32_t>(budget.size()), heap_count),
+                      VK_SUCCESS);
+            EXPECT_EQ(heap_count, 2u);
+            EXPECT_GT(budget[0], 0u);
+
+            uint32_t linear = 0;
+            uint32_t optimal = 0;
+            uint32_t buffer = 0;
+            ASSERT_EQ(host.get_physical_device_format_properties(physical_device, VK_FORMAT_B8G8R8A8_UNORM, linear, optimal, buffer),
+                      VK_SUCCESS);
+            EXPECT_NE(optimal, 0u);
+
+            host.quiesce();
+            ASSERT_NO_THROW(host.serialize(snapshot));
+            host.destroy_instance(instance);
+        }
+
+        vulkan_host restored{};
+        restored.set_headless(true);
+        utils::buffer_deserializer input{snapshot};
+        ASSERT_NO_THROW(restored.deserialize(input, {}));
+
+        VkPhysicalDeviceProperties restored_props{};
+        ASSERT_EQ(restored.get_physical_device_properties(physical_device, &restored_props, sizeof(restored_props), false), VK_SUCCESS);
+        EXPECT_EQ(restored_props.deviceType, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+        restored.destroy_instance(instance);
+    }
 }

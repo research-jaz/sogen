@@ -50,6 +50,7 @@ namespace sogen
         // default loader; otherwise the given vkGetInstanceProcAddr is used, e.g. for a custom driver the
         // embedder loaded. Later calls have no effect.
         void load(void* get_instance_proc_addr);
+        void set_headless(bool headless);
 
         void set_conserve_guest_address_space(bool conserve);
 
