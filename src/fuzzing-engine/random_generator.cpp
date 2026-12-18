@@ -1,10 +1,16 @@
 #include "random_generator.hpp"
+#include <algorithm>
 #include <cstring>
 
 namespace sogen::fuzzer
 {
     random_generator::random_generator()
         : rng_(std::random_device()())
+    {
+    }
+
+    random_generator::random_generator(const uint32_t seed)
+        : rng_(seed)
     {
     }
 
@@ -24,7 +30,6 @@ namespace sogen::fuzzer
         while (i < data.size())
         {
             const auto number = this->generate_number();
-
             const auto remaining_data = data.size() - i;
             const auto data_to_fill = std::min(remaining_data, sizeof(number));
 

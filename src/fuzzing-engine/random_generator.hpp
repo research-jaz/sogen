@@ -1,8 +1,8 @@
 #pragma once
-#include <span>
-#include <random>
 #include <cstdint>
 #include <cstring>
+#include <random>
+#include <span>
 
 namespace sogen::fuzzer
 {
@@ -10,6 +10,7 @@ namespace sogen::fuzzer
     {
       public:
         random_generator();
+        explicit random_generator(uint32_t seed);
 
         void fill(std::span<uint8_t> data);
         void fill(void* data, size_t size);
@@ -38,7 +39,6 @@ namespace sogen::fuzzer
             }
 
             const auto diff = max - min;
-
             return (this->get<T>() % diff) + min;
         }
 
