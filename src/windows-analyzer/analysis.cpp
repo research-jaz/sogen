@@ -778,7 +778,8 @@ namespace sogen
             }
 
             const auto* mod = win_emu.mod_manager.find_by_address(address);
-            const auto is_sus_module = mod != win_emu.mod_manager.ntdll && mod != win_emu.mod_manager.win32u;
+            const auto is_sus_module =
+                mod != win_emu.mod_manager.ntdll && mod != win_emu.mod_manager.win32u && mod != win_emu.mod_manager.wow64_modules_.ntdll32;
             const auto previous_ip = win_emu.current_thread().previous_ip;
             const auto is_valid_32_bit_module = utils::make_lazy([&] {
                 return mod                                                              //
