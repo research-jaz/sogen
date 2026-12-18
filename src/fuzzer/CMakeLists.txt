@@ -17,12 +17,24 @@ endif()
 target_link_libraries(fuzzer PRIVATE
   fuzzing-engine
   windows-emulator
+  backend-selection
+  cli11
 )
 
-if (SOGEN_ENABLE_RUST)
-  target_link_libraries(fuzzer PRIVATE
-    icicle-emulator
-  )
+option(SOGEN_ENABLE_FAST_DECOMP "Enable upfront static basic-block discovery via fast-decomp" ON)
+if(SOGEN_ENABLE_FAST_DECOMP AND NOT MINGW AND NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten" AND
+   EXISTS "${PROJECT_SOURCE_DIR}/deps/fast-decomp/Cargo.toml")
+  if(NOT CARGO)
+    find_program(CARGO cargo)
+  endif()
+  if(CARGO)
+    add_subdirectory(fast-decomp-bridge)
+    target_link_libraries(fuzzer PRIVATE fast-decomp-bridge)
+  endif()
+endif()
+
+if(WIN)
+  target_link_libraries(fuzzer PRIVATE shell32)
 endif()
 
 sogen_strip_target(fuzzer)
